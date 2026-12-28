@@ -33,6 +33,7 @@ vi.mock("electron", () => ({
   app: {
     setName: vi.fn(),
     getPath: vi.fn(() => USER_DATA),
+    getVersion: vi.fn(() => "9.9.9-test"),
     whenReady: vi.fn(() => whenReady),
     on: vi.fn(),
     quit: vi.fn(),
@@ -366,7 +367,7 @@ describe("main runs the refresh scrapers", () => {
   });
 });
 
-describe("main builds and downloads the progress report (Phase 30)", () => {
+describe("main builds and downloads the progress report (Phase 32)", () => {
   it("returns the listMembers failure unchanged, and never opens the save dialog", async () => {
     listMembers.mockReturnValue({
       ok: false,
@@ -420,6 +421,35 @@ describe("main builds and downloads the progress report (Phase 30)", () => {
     const result = await invoke(IPC.DOWNLOAD_PROGRESS_CSV);
 
     expect(result).toEqual({ ok: true, data: null });
+  });
+
+  it("names the file with the local date, not the UTC one", async () => {
+    const originalTz = process.env.TZ;
+    process.env.TZ = "America/New_York";
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-29T03:00:00.000Z") });
+    try {
+      listMembers.mockReturnValue({
+        ok: true,
+        data: {
+          members: [{ email: "a@b.c", name: "A", title: "", pathways: [] }],
+          latestSnapshotAt: "2026-12-01T00:00:00.000Z",
+        },
+      });
+      buildProgressReportCsv.mockReturnValue("");
+
+      await invoke(IPC.DOWNLOAD_PROGRESS_CSV);
+
+      // 03:00 UTC on the 29th is still 22:00 on the 28th in New York.
+      expect(dialog.showSaveDialog).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          defaultPath: expect.stringMatching(/progress-report-2026-12-28\.csv$/),
+        }),
+      );
+    } finally {
+      vi.useRealTimers();
+      if (originalTz === undefined) delete process.env.TZ;
+      else process.env.TZ = originalTz;
+    }
   });
 
   it("writes the generated CSV to the chosen path and returns it when the user confirms", async () => {
@@ -491,6 +521,14 @@ describe("renderer window security invariants (roadmap Phase 11)", () => {
   it("loads the renderer through a preload script — the only bridge into Node", () => {
     const webPreferences = windowOptions[0].webPreferences as Record<string, unknown>;
     expect(webPreferences.preload).toMatch(/preload[\\/]index\.js$/);
+  });
+});
+
+describe("main reports its own packaged version over IPC (Phase 31)", () => {
+  it("resolves GET_APP_VERSION with app.getVersion()'s value, not a hardcoded string", async () => {
+    const result = await invoke(IPC.GET_APP_VERSION);
+
+    expect(result).toEqual({ ok: true, data: "9.9.9-test" });
   });
 });
 

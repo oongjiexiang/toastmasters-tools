@@ -1,12 +1,10 @@
 import { describe, it, expect } from "vitest";
-import { readFileSync } from "fs";
-import { dirname, join, resolve } from "path";
-import { fileURLToPath } from "url";
-import { load as loadYaml } from "js-yaml";
-import type { WorkflowStep, WorkflowJob } from "./fixtures/workflow-shapes";
+import { existsSync, readdirSync, readFileSync, statSync } from "fs";
+import { join, relative } from "path";
+import { loadWorkflowFile, REPO_ROOT, type WorkflowJob } from "./fixtures/workflow-shapes";
 
 /**
- * Phase 28 structural invariant for the CI workflow.
+ * Phase 29 structural invariant for the CI workflow.
  *
  * `.github/workflows/ci.yml`'s `test` job gained a "Typecheck all
  * workspaces" step running `npm run typecheck --workspaces --if-present`,
@@ -21,11 +19,6 @@ import type { WorkflowStep, WorkflowJob } from "./fixtures/workflow-shapes";
  * repo-wide structural/workflow invariant tests.
  */
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const CORE_DIR = resolve(__dirname, "..");
-const REPO_ROOT = resolve(CORE_DIR, "../..");
-const CI_WORKFLOW_PATH = join(REPO_ROOT, ".github", "workflows", "ci.yml");
-
 interface CiWorkflow {
   on?: {
     push?: {
@@ -39,37 +32,102 @@ interface CiWorkflow {
 }
 
 /**
+ * The valid, post-Phase-28 shape of `ci.yml`'s `test` job, as a plain object
+ * rather than a YAML string. Every negative-control fixture below starts
+ * from a fresh copy of this (never a shared reference — each `it` calls
+ * `baseWorkflow()` itself) and mutates exactly the one thing under test, so
+ * each test's actual deviation from "valid" is visible in its own body
+ * instead of buried in a wall of copy-pasted YAML.
+ */
+function baseWorkflow(): CiWorkflow {
+  return {
+    on: {
+      push: { branches: ["**"] },
+      pull_request: { branches: ["main"] },
+    },
+    jobs: {
+      test: {
+        "runs-on": "ubuntu-latest",
+        steps: [
+          { uses: "actions/checkout@v4" },
+          { uses: "actions/setup-node@v4", with: { "node-version": "20", cache: "npm" } },
+          { name: "Install dependencies", run: "npm ci" },
+          { name: "Typecheck all workspaces", run: "npm run typecheck --workspaces --if-present" },
+          { name: "Unit / API / bundle tests", run: "npm test" },
+        ],
+      },
+    },
+  };
+}
+
+/**
  * The contract. Applied to the real workflow file (must hold) and, by the
- * negative-control tests below, to deliberately broken fixture strings
+ * negative-control tests below, to deliberately broken fixture objects
  * (must NOT hold) — proving these assertions aren't vacuously true.
  */
+// A run command whose failure is swallowed via `|| true` / `|| exit 0` lets
+// the gate report success even when the underlying command fails — just as
+// effective a bypass as `continue-on-error`, so this is checked against the
+// command text directly rather than relying on `continue-on-error` alone.
+const FAILURE_SWALLOWED_PATTERN = /\|\|\s*(true|exit 0)\b/;
+
 function assertCiWorkflowShape(workflow: CiWorkflow): void {
   const testJob = workflow.jobs?.test;
   expect(testJob).toBeDefined();
-  expect(testJob?.["runs-on"]).toBe("ubuntu-latest");
+  // Deliberately not pinned to "ubuntu-latest": the runner label is not this
+  // guard's concern (unlike release.yml's windows-2022, which is pinned for
+  // a concrete electron-builder/native-rebuild reason) — a future move to a
+  // dated runner (e.g. ubuntu-24.04) shouldn't fail a typecheck-gate guard.
+  expect(testJob?.["runs-on"]).toBeTruthy();
+
+  // A job-level continue-on-error would let every step's failure — including
+  // typecheck's — pass silently, bypassing every step-level guard below.
+  // continue-on-error also accepts an expression string (e.g. `${{ ... }}`),
+  // not just a literal boolean, so this checks truthiness rather than
+  // `=== true` — a non-empty string would otherwise slip past `.not.toBe(true)`.
+  expect(testJob?.["continue-on-error"]).toBeFalsy();
+
+  // GitHub reports a job skipped by `if:` as successful, so a job-level
+  // condition satisfies the required `test` check without running anything.
+  expect(testJob?.if).toBeUndefined();
+
+  // The gate only bites if it actually runs on PRs into main; an unasserted
+  // trigger is a silent gap a future edit could drop without any assertion
+  // here noticing.
+  expect(workflow.on?.pull_request?.branches).toContain("main");
 
   const steps = testJob?.steps ?? [];
 
   const installStep = steps.find((step) => step.run?.includes("npm ci"));
   expect(installStep).toBeDefined();
 
-  // Phase 28: the typecheck gate must run the workspace-wide typecheck.
+  // Phase 29: the typecheck gate must run the workspace-wide typecheck.
   const typecheckStep = steps.find((step) => step.run?.includes("typecheck --workspaces"));
   expect(typecheckStep).toBeDefined();
 
-  // A step whose `run` text merely *contains* "typecheck --workspaces"
-  // inside a larger command isn't good enough to prove the gate actually
-  // gates: `npm run typecheck --workspaces --if-present || true` would
-  // still match the loose substring check above yet always exit 0, and
-  // `continue-on-error: true` would let a real tsc failure through without
-  // failing the job either way. Pin the exact command and confirm the
-  // step's failure isn't being ignored, so neither can silently neuter the
-  // gate this phase exists to add.
-  expect(typecheckStep?.run?.trim()).toBe("npm run typecheck --workspaces --if-present");
-  expect(typecheckStep?.["continue-on-error"]).not.toBe(true);
+  // Semantic checks on the invariant ("typecheck runs and its failure isn't
+  // swallowed"), not an exact-string pin on the command — a benign flag or
+  // formatting change to the command shouldn't break this guard. Truthiness
+  // (not `=== true`) for the same expression-string reason as the job-level
+  // check above.
+  expect(typecheckStep?.run).not.toMatch(FAILURE_SWALLOWED_PATTERN);
+  expect(typecheckStep?.["continue-on-error"]).toBeFalsy();
+  // A skip-triggering `if:` on the step is just as effective a bypass as
+  // continue-on-error — GitHub Actions treats a skipped step as non-failing.
+  expect(typecheckStep?.if).toBeUndefined();
+
+  // The step must invoke the typecheck, not merely mention it (`echo npm run
+  // typecheck ...`), and nothing may follow it that replaces its exit code
+  // (`; true`, `|| :`, `| cat`). Extra flags stay allowed.
+  expect(typecheckStep?.run?.trim()).toMatch(/^npm run typecheck --workspaces\b[^;|&\n]*$/);
 
   const testStep = steps.find((step) => step.run?.includes("npm test") && step !== typecheckStep);
   expect(testStep).toBeDefined();
+
+  // The test suite's own failure must not be swallowed either.
+  expect(testStep?.run).not.toMatch(FAILURE_SWALLOWED_PATTERN);
+  expect(testStep?.["continue-on-error"]).toBeFalsy();
+  expect(testStep?.if).toBeUndefined();
 
   // Ordering: install -> typecheck -> test, so a type error fails fast
   // before the slower test suite runs, and typecheck never runs before
@@ -88,157 +146,207 @@ function assertCiWorkflowShape(workflow: CiWorkflow): void {
   expect(typecheckStep).not.toBe(testStep);
 }
 
-describe("ci.yml test job (Phase 28 typecheck gate)", () => {
-  const raw = readFileSync(CI_WORKFLOW_PATH, "utf8");
-  const workflow = loadYaml(raw) as CiWorkflow;
+describe("ci.yml test job (Phase 29 typecheck gate)", () => {
+  const workflow = loadWorkflowFile<CiWorkflow>(".github", "workflows", "ci.yml");
 
   it("parses as YAML with a test job", () => {
     expect(workflow.jobs?.test).toBeDefined();
   });
 
-  it("satisfies the full Phase 28 install/typecheck/test contract", () => {
+  it("satisfies the full Phase 29 install/typecheck/test contract", () => {
     assertCiWorkflowShape(workflow);
   });
 });
 
-describe("negative control: the pre-Phase-28 shape is rejected", () => {
+describe("negative control: the pre-Phase-29 shape is rejected", () => {
   // Proves assertCiWorkflowShape can actually fail, and isn't a vacuous
-  // pass no matter what ci.yml contains. This fixture reproduces the exact
-  // pre-Phase-28 ci.yml (as it existed before the typecheck step was
-  // added): npm ci followed directly by npm test, with no typecheck step
-  // in between.
+  // pass no matter what ci.yml contains. Each fixture below is baseWorkflow()
+  // with exactly one deviation applied, so the deviation under test is the
+  // only thing to read in each `it` body.
 
-  it("fails when the typecheck step is missing entirely (pre-Phase-28 shape)", () => {
-    const preP28 = loadYaml(`
-on:
-  push:
-    branches: ["**"]
-  pull_request:
-    branches: [main]
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: npm
-      - name: Install dependencies
-        run: npm ci
-      - name: Unit / API / bundle tests
-        run: npm test
-`) as CiWorkflow;
+  // Guards against every "toThrow" below being vacuously true: if
+  // baseWorkflow() itself already failed assertCiWorkflowShape for some
+  // unrelated reason, every negative control would pass regardless of
+  // whether its own specific mutation was the actual cause.
+  it("baseWorkflow() itself satisfies assertCiWorkflowShape with no mutation applied", () => {
+    expect(() => assertCiWorkflowShape(baseWorkflow())).not.toThrow();
+  });
 
-    expect(() => assertCiWorkflowShape(preP28)).toThrow();
+  it("fails when the typecheck step is missing entirely (pre-Phase-29 shape)", () => {
+    const workflow = baseWorkflow();
+    workflow.jobs!.test!.steps = workflow.jobs!.test!.steps!.filter(
+      (step) => !step.run?.includes("typecheck"),
+    );
+
+    expect(() => assertCiWorkflowShape(workflow)).toThrow();
   });
 
   it("fails when the typecheck step exists but runs after npm test (wrong order)", () => {
-    const wrongOrder = loadYaml(`
-on:
-  push:
-    branches: ["**"]
-  pull_request:
-    branches: [main]
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: npm
-      - name: Install dependencies
-        run: npm ci
-      - name: Unit / API / bundle tests
-        run: npm test
-      - name: Typecheck all workspaces
-        run: npm run typecheck --workspaces --if-present
-`) as CiWorkflow;
+    const workflow = baseWorkflow();
+    const steps = workflow.jobs!.test!.steps!;
+    const typecheckIndex = steps.findIndex((step) => step.run?.includes("typecheck"));
+    const [typecheckStep] = steps.splice(typecheckIndex, 1);
+    steps.push(typecheckStep!);
 
-    expect(() => assertCiWorkflowShape(wrongOrder)).toThrow();
+    expect(() => assertCiWorkflowShape(workflow)).toThrow();
   });
 
-  it("fails when runs-on has drifted to ubuntu-22.04 instead of ubuntu-latest", () => {
-    const wrongRunner = loadYaml(`
-on:
-  push:
-    branches: ["**"]
-  pull_request:
-    branches: [main]
-jobs:
-  test:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: npm
-      - name: Install dependencies
-        run: npm ci
-      - name: Typecheck all workspaces
-        run: npm run typecheck --workspaces --if-present
-      - name: Unit / API / bundle tests
-        run: npm test
-`) as CiWorkflow;
+  it("fails when runs-on is missing entirely (no runner means the job can't run at all)", () => {
+    const workflow = baseWorkflow();
+    delete workflow.jobs!.test!["runs-on"];
 
-    expect(() => assertCiWorkflowShape(wrongRunner)).toThrow();
+    expect(() => assertCiWorkflowShape(workflow)).toThrow();
   });
 
   it("fails when the typecheck step is marked continue-on-error (gate is neutered)", () => {
-    const neutered = loadYaml(`
-on:
-  push:
-    branches: ["**"]
-  pull_request:
-    branches: [main]
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: npm
-      - name: Install dependencies
-        run: npm ci
-      - name: Typecheck all workspaces
-        continue-on-error: true
-        run: npm run typecheck --workspaces --if-present
-      - name: Unit / API / bundle tests
-        run: npm test
-`) as CiWorkflow;
+    const workflow = baseWorkflow();
+    const typecheckStep = workflow.jobs!.test!.steps!.find((step) => step.run?.includes("typecheck"));
+    typecheckStep!["continue-on-error"] = true;
 
-    expect(() => assertCiWorkflowShape(neutered)).toThrow();
+    expect(() => assertCiWorkflowShape(workflow)).toThrow();
+  });
+
+  it("fails when continue-on-error is an expression string rather than a literal `true` (still neuters the gate)", () => {
+    const workflow = baseWorkflow();
+    const typecheckStep = workflow.jobs!.test!.steps!.find((step) => step.run?.includes("typecheck"));
+    typecheckStep!["continue-on-error"] = "${{ always() }}";
+
+    expect(() => assertCiWorkflowShape(workflow)).toThrow();
   });
 
   it("fails when the typecheck step's failure is swallowed (e.g. `|| true`)", () => {
-    const swallowed = loadYaml(`
-on:
-  push:
-    branches: ["**"]
-  pull_request:
-    branches: [main]
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: npm
-      - name: Install dependencies
-        run: npm ci
-      - name: Typecheck all workspaces
-        run: npm run typecheck --workspaces --if-present || true
-      - name: Unit / API / bundle tests
-        run: npm test
-`) as CiWorkflow;
+    const workflow = baseWorkflow();
+    const typecheckStep = workflow.jobs!.test!.steps!.find((step) => step.run?.includes("typecheck"));
+    typecheckStep!.run += " || true";
 
-    expect(() => assertCiWorkflowShape(swallowed)).toThrow();
+    expect(() => assertCiWorkflowShape(workflow)).toThrow();
+  });
+
+  it("fails when the pull_request trigger no longer targets main (gate stops running on PRs)", () => {
+    const workflow = baseWorkflow();
+    delete workflow.on!.pull_request;
+
+    expect(() => assertCiWorkflowShape(workflow)).toThrow();
+  });
+
+  it("fails when the test job is marked continue-on-error at the job level (every step's failure is swallowed)", () => {
+    const workflow = baseWorkflow();
+    workflow.jobs!.test!["continue-on-error"] = true;
+
+    expect(() => assertCiWorkflowShape(workflow)).toThrow();
+  });
+
+  it("fails when the typecheck step has a skip-triggering `if` (step can be silently skipped)", () => {
+    const workflow = baseWorkflow();
+    const typecheckStep = workflow.jobs!.test!.steps!.find((step) => step.run?.includes("typecheck"));
+    typecheckStep!.if = "false";
+
+    expect(() => assertCiWorkflowShape(workflow)).toThrow();
+  });
+
+  it("fails when the whole test job has a skip-triggering `if` (a skipped job reports success)", () => {
+    const workflow = baseWorkflow();
+    workflow.jobs!.test!.if = false;
+
+    expect(() => assertCiWorkflowShape(workflow)).toThrow();
+  });
+
+  it.each([
+    "npm run typecheck --workspaces --if-present; true",
+    "npm run typecheck --workspaces --if-present || :",
+    "echo npm run typecheck --workspaces --if-present",
+  ])("fails when the typecheck command cannot fail the step: %s", (run) => {
+    const workflow = baseWorkflow();
+    const typecheckStep = workflow.jobs!.test!.steps!.find((step) => step.run?.includes("typecheck"));
+    typecheckStep!.run = run;
+
+    expect(() => assertCiWorkflowShape(workflow)).toThrow();
+  });
+
+  it("fails when the npm test step's failure is swallowed", () => {
+    const workflow = baseWorkflow();
+    const testStep = workflow.jobs!.test!.steps!.find((step) => step.run === "npm test");
+    testStep!.run = "npm test || true";
+
+    expect(() => assertCiWorkflowShape(workflow)).toThrow();
+  });
+});
+
+/**
+ * Phase 29 review finding: `--if-present` makes `npm run typecheck
+ * --workspaces --if-present` silently skip any workspace whose package.json
+ * has no `typecheck` script, rather than failing. `assertCiWorkflowShape`
+ * above can only see that the *command* is invoked — it has no visibility
+ * into whether every workspace still defines the script that command
+ * depends on. If a future workspace ever drops that script, the gate would
+ * pass vacuously for it: the exact silent-regression shape (Phase 23) this
+ * whole guard exists to prevent, just one level down. This closes that hole
+ * directly against the real package.json files.
+ *
+ * The workspace list is resolved from the root package.json's own
+ * `workspaces` globs (`apps/*`, `packages/*`), not hardcoded — a hardcoded
+ * list would itself go silently stale the moment a 4th workspace is added,
+ * which is exactly the blind spot this block exists to close.
+ */
+function resolveWorkspaceDirs(): string[] {
+  const rootPkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as {
+    workspaces?: string[];
+  };
+
+  const dirs: string[] = [];
+  for (const glob of rootPkg.workspaces ?? []) {
+    // This repo's root package.json only ever uses the simple "<parent>/*"
+    // shape (e.g. "apps/*", "packages/*") — not a general glob engine.
+    const match = /^(.+)\/\*$/.exec(glob);
+    if (!match) continue;
+
+    const parentDir = join(REPO_ROOT, match[1]!);
+    if (!existsSync(parentDir)) continue;
+
+    for (const entry of readdirSync(parentDir)) {
+      const candidate = join(parentDir, entry);
+      if (statSync(candidate).isDirectory() && existsSync(join(candidate, "package.json"))) {
+        dirs.push(candidate);
+      }
+    }
+  }
+  return dirs;
+}
+
+const WORKSPACE_DIRS = resolveWorkspaceDirs();
+
+function assertHasTypecheckScript(pkg: { scripts?: Record<string, string> }): void {
+  expect(pkg.scripts?.typecheck).toBeTruthy();
+}
+
+describe("every --if-present typecheck target still defines a typecheck script", () => {
+  // Guards against a vacuous pass: if resolveWorkspaceDirs() silently found
+  // nothing (e.g. the workspaces globs stopped matching this repo's actual
+  // layout), the it.each below would run zero times and report all green
+  // for the wrong reason.
+  it("finds this repo's real workspace directories to check", () => {
+    expect(WORKSPACE_DIRS.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it.each(WORKSPACE_DIRS.map((dir) => ({ dir, relDir: relative(REPO_ROOT, dir) })))(
+    "$relDir's package.json declares scripts.typecheck",
+    ({ dir }) => {
+      const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+      assertHasTypecheckScript(pkg);
+    },
+  );
+});
+
+describe("negative control: a workspace package.json missing scripts.typecheck is rejected", () => {
+  it("fails when scripts.typecheck is absent (the exact --if-present silent-skip hole)", () => {
+    const brokenPkg = { name: "@toastmasters/example", scripts: { build: "tsc" } };
+
+    expect(() => assertHasTypecheckScript(brokenPkg)).toThrow();
+  });
+
+  it("fails when the package.json has no scripts section at all", () => {
+    const brokenPkg: { scripts?: Record<string, string> } = {};
+
+    expect(() => assertHasTypecheckScript(brokenPkg)).toThrow();
   });
 });

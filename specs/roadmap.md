@@ -2062,103 +2062,201 @@ rationale for a change that doesn't alter the shipped binary._
 > typecheck gate) down to **Phase 28**. Version targets re-sequenced to stay monotonic: this
 > phase takes the patch bump `1.11.2` that Phase 28 was going to use; Phase 28 moves to `1.11.3`.
 
-## Phase 27 — Done (Fix: Basecamp login window hangs on a blank page, no cookie captured, patch → 1.11.2)
+## Phase 27 — Done (Fix: in-app login crashes on close; keep the Basecamp SPA URL that mints an authenticated session, patch → 1.11.2)
 
 _Reported by the VPE: logging in via **File → Log in to Toastmasters…** succeeds against the
-first (TI) window, but the second (Basecamp) window "did not respond, and the page was blank,"
-hangs until force-closed, and afterwards `BASECAMP_SESSIONID` is never captured — so "Refresh
-Progress" has nothing to work with. Reproduced and root-caused directly (see Finding below), not
-guessed. **Bug fix to an existing shipped flow (Phase 12/16), no new feature** — patch bump →
-`1.11.2`._
+first (TI) window, then the second (Basecamp) window "went blank and crashed" with a main-process
+error dialog. Root-caused to a reverted over-engineered "resilience" pass, not the login flow
+itself (see Findings). **Bug fix to an existing shipped flow (Phase 12/16), no new feature** —
+patch bump → `1.11.2`._
 
-> **Finding (root cause, confirmed by fetching the actual URL):** `BASECAMP_LOGIN_URL`
-> (`apps/desktop/src/main/auth.ts:36`, `https://app.basecamp.toastmasters.org/dashboard`) returns
-> **HTTP 200 with a completely empty body** — a pure client-rendered SPA shell, not a login form
-> and not server-rendered at all. On a fresh, unauthenticated `persist:toastmasters` partition,
-> that SPA's boot sequence fires a background `login_refresh` XHR to `basecamp.toastmasters.org`
-> which is **blocked by CORS** (no `Access-Control-Allow-Origin` header for that
-> cross-subdomain call with no session cookie yet to authorize it — visible in the reported
-> DevTools console as `Access to XMLHttpRequest … has been blocked by CORS policy`). Basecamp's
-> own client-side recovery path for that failure — presumably a redirect into its TI-SSO login —
-> **itself throws an uncaught exception** (`Error: getLocale called before configuring i18n. Call
-> configure with messages first.`, thrown from its own `ErrorPage` component) before rendering
-> anything. This is a genuine bug in **Basecamp's own bundle**, confirmed third-party (not our
-> code) — we cannot patch it directly, and the page is left permanently, unrecoverably blank.
->
-> **Our contribution to the pain (the part we control and must fix):** `openLoginWindow`
-> (`apps/desktop/src/main/auth.ts:268`) sets `autoHideMenuBar: true` and, correctly for security,
-> no preload/script injection into this third-party window (`sandbox: true`,
-> `contextIsolation: true`, `nodeIntegration: false` — do not weaken these). The combination means
-> there is **no reload/retry affordance visible to the user at all**, and `runLoginFlow` has no
-> way to detect "this window is showing a permanently broken page" — it just waits for
-> `watchForNavigationCapture` to resolve, which it never will. The user's only option is to
-> force-close the window, at which point `harvestCookies` finds nothing and `applyCookies` writes
-> nothing — exactly the reported symptom (hangs until closed; `BASECAMP_SESSIONID` never set).
-> The fix is **resilience in our window**, not a patch to Basecamp's bundle we don't own.
+> **Finding #1 — the actual crash (the real bug):** an earlier pass tried to make `openLoginWindow`
+> *resilient to* a blank Basecamp page — a `webContents.on("console-message")` failure-signature
+> listener, an auto-reload with a retry cap, an `F5`/`Ctrl+R` `before-input-event` binding, and a
+> `gaveUp` result surfaced to the renderer. It was built and packaged as **1.11.2** and the VPE
+> installed it. It **crashed on the happy path**: the `win.once("closed", …)` cleanup handler called
+> `win.webContents.off(…)`, but `win.webContents` is a native getter that throws `TypeError: Object
+> has been destroyed` the instant the window is closed — so every *successful* login (which closes
+> the window) died with an uncaught main-process exception (`A JavaScript error occurred in the main
+> process … Object has been destroyed`, at `BrowserWindow.<anonymous>` in the packaged
+> `out/main/index.js`, confirmed by extracting the installed `app.asar`). This phase deliberately
+> does **not** reintroduce any of that machinery — no `console-message` listener, no auto-reload, no
+> input-event rebinding, no `gaveUp` plumbing. The committed 1.11.1 flow (simple two-window
+> sequence, listeners removed via the saved `webContents` *parameter* reference — never
+> `win.webContents` — so nothing touches the destroyed getter) is already crash-free; the fix is to
+> keep it that way and never ship the resilience subsystem.
 
-- [x] **(item 1) Detect the known failure signature without any script injection.** Electron
-      surfaces third-party console output to the main process natively — no preload/content-script
-      needed, so the hardened `webPreferences` are untouched. In `openLoginWindow`, listen to the
-      Basecamp window's `webContents.on("console-message")` for an error-level message during the
-      login attempt (matching the observed signature — an uncaught exception logged from the
-      renderer, e.g. containing `"getLocale called before configuring i18n"` or a CORS-blocked
-      XHR to `login_refresh`). Treat this as a distinct "third-party page crashed" signal, separate
-      from a normal in-progress login.
-- [x] **(item 2) Auto-reload once, then cap retries.** On detecting item 1's signature with no
-      successful navigation-away-from-login within a short grace window (e.g. 5s), call
-      `win.webContents.reload()` automatically — a fresh reload frequently clears a one-off
-      CORS/session race on the client's boot sequence. Cap at a small fixed number of automatic
-      reloads (e.g. 2) so a genuine Basecamp outage doesn't reload forever; track the attempt count
-      per `openLoginWindow` call, not globally.
-- [x] **(item 3) A manual escape hatch that doesn't touch the hardened webPreferences.** Today
-      `autoHideMenuBar: true` removes the *only* native recovery path (a menu-driven reload) on top
-      of removing script injection. Add a `before-input-event` listener on the window (an
-      Electron-level input listener, not a script injected into the third-party page — the
-      security posture is unchanged) that binds `F5`/`Ctrl+R` to `webContents.reload()`, so a user
-      who notices a stuck blank page has a manual way to retry without force-closing the whole
-      login flow.
-- [x] **(item 4) Give up cleanly if retries are exhausted.** If item 2's retry cap is hit with the
-      needed cookie still not captured, close the window (as today) but have `runLoginFlow`/the
-      `AUTH_LOGIN` IPC response distinguish this case so the renderer can show a clear message
-      instead of a silent "not logged in" — reuse the existing toast pattern:
-      "Basecamp didn't finish signing in. Try **Log in** again, or use **Open Credentials File…**
-      to paste the cookie manually." (the Phase 11/12 manual fallback already exists — this just
-      surfaces it at the moment it's actually needed).
-- [x] **Tests.** Unit-test the retry/backoff logic with a mocked `webContents` (fires the
-      `console-message` signature, asserts a bounded number of `reload()` calls, asserts the
-      distinct "gave up" status once the cap is hit) — mirrors the existing pure-helper testing
-      style already used for `watchForCapture`/`watchForNavigationCapture` in this file.
-- [x] **Docs.** Update `apps/desktop/USER_GUIDE.md`'s login/troubleshooting section to mention
-      that a stuck Basecamp login window now retries automatically, and that "Open Credentials
-      File…" is the fallback if it still doesn't complete.
+> **Finding #2 — why `BASECAMP_LOGIN_URL` must stay the app-SPA host (a mid-phase wrong turn,
+> corrected):** a first cut of this phase repointed `BASECAMP_LOGIN_URL` from
+> `https://app.basecamp.toastmasters.org/dashboard` to the bare API host
+> `https://basecamp.toastmasters.org/`, reasoning it should match the host `harvestCookies` reads
+> the `sessionid` from (`BASECAMP_COOKIE_URL`). **That regressed refresh to HTTP 401/403** and was
+> caught in the VPE's manual test: both windows showed and the second closed *gracefully*, but every
+> scrape then failed with 401/403. Cause: the scraper authenticates against
+> `basecamp.toastmasters.org/api/bcm/progress/` (`packages/core/config.ts:8`) with an
+> **authenticated** `sessionid`, and that authenticated session is minted only by the Base Camp app
+> SPA (`app.basecamp.toastmasters.org`) completing its TI-SSO handshake (the `login_refresh` XHR)
+> once the TI window has logged the shared partition in. The bare host merely 302-redirects an
+> unauthenticated visit to `toastmasters.org` and leaves an **anonymous** `sessionid` — which the
+> `watchForNavigationCapture` gate still captures (login "succeeds", window closes gracefully),
+> producing a cookie that fails every subsequent API call. So the **login host (the SPA that mints
+> the session) and the harvest/API host are deliberately different**; `BASECAMP_LOGIN_URL` stays
+> `https://app.basecamp.toastmasters.org/dashboard`, exactly as it was through 1.8.0 (which the VPE
+> confirmed working). The blank-shell/i18n crash that SPA can throw only occurs on a *fresh,
+> unauthenticated* partition; because `runLoginFlow` opens this window **second** — after TI login —
+> it boots authenticated and renders, which is why 1.8.0 never hit it in normal use.
+
+- [x] **(item 1) Do not ship the resilience machinery.** Keep the committed flow: no
+      `console-message` listener, no auto-reload/retry cap, no `before-input-event` F5/Ctrl+R
+      binding, no `gaveUp` result. Confirm the `win.once("closed", …)` handler never dereferences
+      `win.webContents` (the `Object has been destroyed` crash surface). `webPreferences` unchanged
+      (`sandbox: true`, `contextIsolation: true`, `nodeIntegration: false`, no preload).
+- [x] **(item 2) Keep `BASECAMP_LOGIN_URL = https://app.basecamp.toastmasters.org/dashboard`.** This
+      is the SPA host that drives the authenticated SSO handshake; the bare API host yields only an
+      anonymous session (→ 401/403 on refresh). Document the two-host split in the constant's doc
+      comment so a future reader doesn't "helpfully" collapse them onto the harvest host again.
+- [x] **(item 3) Leave the two-window SSO-fallback flow intact.** `runLoginFlow` already opens the
+      Basecamp window only when TI SSO did **not** already capture the `sessionid` — the 1.8.0-era
+      behaviour the VPE confirmed working. Do not add delays, retries, or extra windows.
+- [x] **Tests.** Guard the corrected contract cheaply and durably: unit tests that
+      `new URL(BASECAMP_LOGIN_URL).host === "app.basecamp.toastmasters.org"` (the session-minting SPA
+      host) and that it is **not** the same host as `BASECAMP_COOKIE_URL` (guards against re-collapsing
+      onto the API host — the exact 401/403 regression above). Existing pure-helper tests for
+      `watchForNavigationCapture`/`harvestCookies` are unaffected. No `webContents` mock or reload
+      assertions — there is no reload logic to test.
+- [x] **Docs.** `apps/desktop/USER_GUIDE.md`'s login section already covers the optional second
+      Basecamp window and the "Open Credentials File…" manual fallback; keep that wording (no
+      "real Base Camp site" claim — the second window is the app SPA, not a rewrite of the flow).
 - [x] **Version bump:** patch-bump every workspace `package.json` `version` to `1.11.2`; after
       validation, tag `v1.11.2` (or let the merge-to-`main` automation cut it).
 
 **Validation:**
-1. [x] `grep -n "console-message" apps/desktop/src/main/auth.ts` — the failure-signature listener
-   is present on the Basecamp login window.
-2. [x] A unit test (mocked `webContents`) proves: the signature triggers at most the capped number
-   of `reload()` calls, not unbounded; a successful navigation-away-from-login before the grace
-   window elapses does **not** trigger a spurious reload.
-3. [x] `grep -nE "before-input-event|F5|Ctrl\+R" apps/desktop/src/main/auth.ts` — manual reload
-   binding present; `sandbox: true`, `contextIsolation: true`, `nodeIntegration: false`, and no
-   preload are unchanged in the same window's `webPreferences` (security posture not weakened).
-4. [x] A test proves that exhausting the retry cap produces a distinguishable "gave up" result
-   from `runLoginFlow`/`AUTH_LOGIN`, and that the renderer surfaces the "Open Credentials File…"
-   fallback message on that result (not a silent not-logged-in state).
-5. [x] `npm test` green (floor: the Phase 26 count, 447 — 272 core + 175 desktop) plus the new
-   cases above; `npm run typecheck --workspaces --if-present`, `npm run lint`, and
+1. [x] `grep -n "BASECAMP_LOGIN_URL" apps/desktop/src/main/auth.ts` — reads
+   `https://app.basecamp.toastmasters.org/dashboard` (the SPA host), **not** the bare API host.
+2. [x] A unit test proves `new URL(BASECAMP_LOGIN_URL).host` is `app.basecamp.toastmasters.org` and
+   differs from `new URL(BASECAMP_COOKIE_URL).host` — the login/session-minting host and the
+   harvest/API host stay distinct (guards the 401/403 anonymous-session regression).
+3. [x] `grep -nE "console-message|before-input-event|reload\(\)|gaveUp" apps/desktop/src/main/auth.ts`
+   — **no matches**: the reverted auto-reload machinery is confirmed absent, and the `win.once("closed")`
+   handler does not touch `win.webContents` (no `Object has been destroyed` crash surface).
+4. [x] `npm test` green (floor: the Phase 26 count, 447 — 272 core + 175 desktop) plus the new
+   host-contract cases; `npm run typecheck --workspaces --if-present`, `npm run lint`, and
    `npm run format:check` all clean.
-6. [x] `grep -h '"version"' package.json packages/*/package.json apps/*/package.json` — all read
+5. [x] `grep -h '"version"' package.json packages/*/package.json apps/*/package.json` — all read
    `1.11.2`.
-7. [ ] **Manual (user):** reproduce the original bug (or wait for it to recur), confirm the window
-   now auto-reloads instead of hanging silently; if it still doesn't complete, confirm the
-   renderer shows the new "didn't finish signing in" message with a working "Open Credentials
-   File…" path; confirm the existing TI-only and TI+SSO-covers-Basecamp login paths are unaffected.
+6. [x] **Manual (VPE):** ran the rebuilt `.exe`, logged in via **File → Log in to Toastmasters…**,
+   confirmed a successful login no longer crashes with the main-process error dialog on close, AND
+   that **Refresh Progress then succeeds** (no 401/403 — `BASECAMP_SESSIONID` is an authenticated
+   session).
+
+> **Note (shipped, verified 2026-07-19):** landed as the two-commit branch
+> `fix/basecamp-login-hang-and-typography-spec` → PR #18. Root-caused directly, not guessed: the
+> crashing `1.11.2` build was disassembled by extracting its installed `app.asar`, which pinned the
+> throw to `win.webContents.off(…)` inside the `win.once("closed", …)` handler (`win.webContents` is
+> a native getter that throws `Object has been destroyed` once the window is closed) — a reverted
+> over-engineered auto-reload pass, absent from the committed source. The mid-phase 401/403 was the
+> VPE's own manual test catching a wrong turn: repointing `BASECAMP_LOGIN_URL` at the bare API host
+> `basecamp.toastmasters.org/` captured only an anonymous `sessionid` (the host 302-redirects an
+> unauthenticated visit and the nav-capture gate grabbed the anonymous cookie), so login "succeeded"
+> but every scrape 401/403'd; reverted to the `app.basecamp.toastmasters.org/dashboard` SPA host
+> (the 1.8.0 URL that mints an authenticated session via its TI-SSO `login_refresh` handshake). The
+> shipped `1.11.2` `app.asar` was re-extracted and verified: correct `BASECAMP_LOGIN_URL`, and no
+> `console-message`/`before-input-event`/`gaveUp`/`win.webContents.off` crash surface. `npm test`
+> reproduced **177/177 desktop** (up 2 from the Phase 26 floor of 175 — the new host-contract
+> tests), `typecheck`/`lint` clean; all four workspace `package.json` read `1.11.2`.
+>
+> **Toolchain note (not a code change, surfaced during the build):** the packaged `electron-builder`
+> step needs `require(esm)`, which arrives in Node ≥ 20.19; the dev box was on 20.10.0 and had to be
+> bumped (CI's `node-version: "20"` already resolves to a new-enough 20.x, so CI was unaffected).
+> Local `node_modules` was also stale (Electron 33 vs the pinned 43) and was re-synced.
+
+> **Correction (2026-07-19, the "Done" status above was premature — the crash was never actually
+> fixed):** a `workflow_dispatch` build from `main` at the PR #18 merge commit (`aa6f87c`) reproduced
+> the identical `TypeError: Object has been destroyed` crash on a successful login, closing the
+> second (Basecamp) window. Root cause: this phase's fix commit (`f846e93`) was authored on a branch
+> forked **before** a separately-merged PR #14 (`74b722c`, "fix Basecamp login window hanging on a
+> blank page") added the auto-reload resilience machinery — `console-message` listener,
+> `before-input-event` F5/Ctrl+R rebinding, `gaveUp` plumbing — to `openLoginWindow`. `f846e93` only
+> touched the `BASECAMP_LOGIN_URL`/`BASECAMP_COOKIE_URL` doc comments; there was no machinery on that
+> branch yet to remove, despite the commit message's claim ("This drops that machinery entirely").
+> When the feature branch subsequently merged `main` back in (`ccf167f`, a clean auto-merge — nothing
+> conflicted), PR #14's machinery merged in untouched and PR #18 shipped believing the crash was
+> gone. **Findings #1 and #2 above are still both correct** (the crash mechanism and the
+> `BASECAMP_LOGIN_URL` host requirement are accurately root-caused) — only the claim that the
+> machinery was absent from the shipped tree, and validation items 1 and 3, do not hold: `git show
+> aa6f87c:apps/desktop/src/main/auth.ts` shows `win.once("closed", …)` still calling
+> `win.webContents.off(…)` after the window is destroyed, on `main`, today. The PR's "Note (shipped,
+> verified…)" re-extraction claim was evidently checked against the wrong build. **The real fix is
+> Phase 28 below** — which also revisits the original "delete the machinery" premise: PR #14 added it
+> for a real, separate bug (the blank-page hang), so deleting it would silently reintroduce that bug
+> rather than genuinely fixing anything.
 
 ---
 
-## Phase 28 — Done (Add a typecheck gate to CI, patch → 1.11.3)
+## Phase 28 — Done (Fix: actually remove the `win.webContents` post-destroy dereference that still crashes login on close, patch → 1.11.3)
+
+_Phase 27 was marked Done without the crash actually being fixed — see the Correction note above.
+The `win.once("closed", …)` handler in `openLoginWindow` (`apps/desktop/src/main/auth.ts`) still
+called `win.webContents.off(...)` after the window (and its native `webContents` getter) had been
+destroyed, throwing `TypeError: Object has been destroyed` on every successful login that closed the
+second window. **This phase keeps PR #14's auto-reload resilience machinery** (it fixes a real,
+separate bug — the blank-page hang — and deleting it would silently reintroduce that bug) and fixes
+only the actual defect: capture the `webContents` reference once, immediately after the
+`BrowserWindow` is constructed, and use that captured reference — never `win.webContents` — anywhere
+inside `openLoginWindow`, including the `closed` handler. **Bug fix to an existing shipped flow, no
+new feature — patch bump → `1.11.3`.**_
+
+> **Why the Phase 27 test suite didn't catch this:** `apps/desktop/tests/auth.test.ts`'s
+> `FakeBrowserWindow.webContents` was a plain field, always readable — unlike real Electron's
+> `BrowserWindow.webContents`, which is a native getter that throws once the window is destroyed. So
+> every existing `win.close()`-driven test exercised the `closed` handler without ever hitting the
+> throw, green by construction. Fixed by adding an opt-in `FakeBrowserWindow.strictWebContentsAccess`
+> flag (default `false`, so every pre-existing test — several of which read `win.webContents` for
+> inspection *after* calling `win.close()` — keeps its current lenient behaviour unchanged) that a new,
+> dedicated describe block turns on to reproduce the real throwing contract precisely where the bug
+> lives.
+
+- [x] **(item 1) Capture `webContents` once, right after construction.** `const webContents =
+      win.webContents;` immediately after `new BrowserWindow(...)`; every subsequent read
+      (`buildCaptureSignal`, `safeReload`, the `console-message`/`before-input-event` listener
+      registration, and the `closed` handler's `.off()` calls) uses this captured reference instead
+      of re-reading `win.webContents`. `win.isDestroyed()` and `win.loadURL()`/`win.close()` calls on
+      `win` itself are unaffected — only `.webContents` reads move to the captured reference.
+- [x] **(item 2) Keep the Phase 27 resilience machinery.** No change to `console-message` detection,
+      the auto-reload cap, F5/Ctrl+R rebinding, or `gaveUp` plumbing — PR #14 added it for the
+      blank-page-hang bug, which is still real. This phase is a pure crash fix, not a rollback.
+- [x] **Tests.** Add `apps/desktop/tests/auth.test.ts::FakeBrowserWindow.strictWebContentsAccess`
+      (opt-in, default off) so `.webContents` throws `TypeError: Object has been destroyed` once
+      `destroyed` is true, mirroring real Electron. A new describe block opts in and closes a live
+      `openLoginWindow` window, asserting `win.close()` does not throw and the promise resolves
+      `{ gaveUp: false }` — proven to fail against the pre-fix source (verified: both new tests threw
+      `TypeError: Object has been destroyed` before the `auth.ts` change above, passed after).
+- [x] **Version bump:** patch-bump every workspace `package.json` `version` to `1.11.3`; after
+      validation, tag `v1.11.3` (or let the merge-to-`main` automation cut it).
+
+**Validation:**
+1. [x] `grep -n "const webContents = win.webContents" apps/desktop/src/main/auth.ts` — the reference
+   is captured once, immediately after construction.
+2. [x] `grep -n "win.webContents" apps/desktop/src/main/auth.ts` — **no matches** inside
+   `openLoginWindow` (the export's JSDoc above it may still say `win.webContents` in prose; only the
+   executable code matters here) — every live use goes through the captured `webContents` local.
+3. [x] The two new `strictWebContentsAccess` regression tests in `auth.test.ts` reproduce the crash
+   (throw `TypeError: Object has been destroyed`) against the pre-fix source and pass clean against
+   the fixed source — confirmed by running both ways.
+4. [x] `npm test` green: **272 core + 206 desktop = 478**, reproduced. Desktop is up 2 from the 204
+   already on `main` at this phase's start (PR #14's Phase 27 tests had already landed there,
+   independently of the incomplete Phase 27 fix branch) — the 2 new `strictWebContentsAccess`
+   regression tests. `npm run typecheck --workspaces --if-present`, `npm run lint`, and `npm run
+   format:check` all clean on the touched files (`auth.ts`, `auth.test.ts`).
+5. [x] `grep -h '"version"' package.json packages/*/package.json apps/*/package.json` — all read
+   `1.11.3`.
+6. [ ] **Manual (VPE):** rebuild the `.exe`, log in via **File → Log in to Toastmasters…**, confirm a
+   successful login no longer crashes with the main-process error dialog on close, and **Refresh
+   Progress still succeeds**. **Not yet performed — requires a real rebuild and the VPE's own login.**
+
+---
+
+## Phase 29 — Done (Add a typecheck gate to CI, shipped with Phase 32 in 1.14.0)
 
 _Phase 23's closing note flagged a concrete, evidenced CI gap: `.github/workflows/ci.yml`'s
 `test` job runs `npm test` only and **never** runs any workspace's `typecheck` script. That is
@@ -2169,7 +2267,7 @@ own validation until an out-of-band `npm run typecheck --workspaces --if-present
 Phase 23 fixed that specific error but explicitly left closing the gate itself to "a future
 phase." This is that phase: put `typecheck` into the same CI gate as the tests, so a `tsc` error
 in any workspace fails the PR check instead of a green `npm test` masking it. **Pipeline-only —
-the shipped `.exe` is byte-identical** — so a **patch bump → `1.11.3`**, the same rationale
+the shipped `.exe` is byte-identical** — so a **patch bump → `1.11.4`**, the same rationale
 Phase 15 used for its pipeline-only patch._
 
 > **Finding (grounds the scope):** all three workspaces already expose a `typecheck` script
@@ -2201,116 +2299,115 @@ Phase 15 used for its pipeline-only patch._
       same shape as `packages/core/tests/release-workflow.test.ts` (js-yaml load + a negative
       control): assert the `test` job includes the `typecheck` invocation, with a control that
       fails against the pre-phase `ci.yml` shape so the gate can't be silently dropped later.
-- [x] **Version bump:** patch-bump every workspace `package.json` `version` to `1.11.3`; after
-      validation, tag `v1.11.3` (or let the merge-to-`main` automation cut it).
+- [x] **Version bump:** patch-bump every workspace `package.json` `version` to `1.11.4`; after
+      validation, tag `v1.11.4` (or let the merge-to-`main` automation cut it).
 
 **Validation:**
 1. [x] `grep -nE "typecheck" .github/workflows/ci.yml` — the `test` job runs a workspace
       typecheck; the file still parses as valid YAML (js-yaml load).
 2. [x] `npm run typecheck --workspaces --if-present` exits 0 across `@toastmasters/core`,
       `@toastmasters/ui`, and `@toastmasters/desktop` — the new gate is green on the current tree.
-3. [x] `npm test` green (floor: the Phase 27 count) including the
+3. [x] `npm test` green (floor: the Phase 28 count, 478 — 272 core + 206 desktop) including the
       new `ci.yml` structural test and its negative control (which must fail on the pre-phase
       workflow shape).
 4. [x] If the `typescript` pin was hoisted: `grep -n "typescript" package.json` shows the root
       pin and each workspace still resolves a `5.x` (no TS6 drift); `npm run typecheck` stays
       clean.
 5. [x] `grep -h '"version"' package.json packages/*/package.json apps/*/package.json` — all read
-      `1.11.3`.
+      `1.11.4`.
 6. [ ] **Confirmed after push (requires a real PR run on GitHub, not headlessly verifiable —
       same caveat as Phase 15's item 2):** the PR's `test` check runs the typecheck step and stays
       the required context under branch protection; optionally, a deliberately-introduced `tsc`
       error on a throwaway branch turns the `test` check red, proving the gate bites.
 
-> **Note:** The first two checklist items above — the `ci.yml` typecheck step itself and the
-> root-level `typescript` pin — were **already shipped before this phase started.** Both landed
-> incidentally in commit `75fae31` ("Apply architecture review fixes to PR #8"), a review-fix
-> applied to PR #8 immediately after Phase 23 was marked Done, in direct response to Phase 23's
-> own closing note flagging this exact gap. That commit added the "Typecheck all workspaces" step
-> to `.github/workflows/ci.yml`'s `test` job (between "Install dependencies" and "Unit / API /
-> bundle tests" — the same shape validated below) and added `"typescript": "5.9.3"` (exact,
-> matching the existing `jsdom`/`cssstyle` style) to root `package.json`'s `overrides` — not
-> `devDependencies` as this phase's checklist text above literally describes, but functionally the
-> same "single source of truth that stops root-hoisting drift" outcome the item was written to
-> achieve, and the stronger of the two mechanisms (an `overrides` entry is enforced repo-wide;
-> a `devDependencies` caret range is not). Neither was reflected back into this Phase 28 entry at
-> the time, since the fix landed against Phase 23's PR, not a Phase 28 PR. This session's
-> investigation confirmed both were in place and green (`npm run typecheck --workspaces
-> --if-present` exits 0; `npm ls typescript --workspaces` shows all three workspaces resolving
-> `5.9.3`) before any Phase 28 work began. **This phase's own, real delta was narrower but still
-> load-bearing:** `packages/core/tests/ci-workflow.test.ts`, a structural guard test (mirroring
-> `packages/core/tests/release-workflow.test.ts`'s pattern) that parses `ci.yml` with `js-yaml` and
-> asserts the `test` job runs, in order, an install step, an unneutered `typecheck --workspaces
-> --if-present` step (not defeated by `continue-on-error: true` or `|| true`), and `npm test` —
-> with five negative-control fixtures (missing step, wrong order, `runs-on` drift,
-> `continue-on-error` neutering, `|| true` swallowing) proving the guard can actually fail, not
-> just vacuously pass. Before this phase, the gate existed in `ci.yml` but nothing pinned its shape
-> down in a test the way `release.yml`'s equivalent has been guarded since Phase 15 — a future edit
-> could have silently weakened or removed it with no red test to catch that. Plus the version bump
-> to `1.11.3` across all four workspace `package.json` files. `npm test` reproduced 279/279 core
-> (was 272 before this phase — the new file's 2 direct-shape tests + 5 negative controls) and
-> 202/202 desktop (unchanged), `npm run lint` and `npm run format:check` both clean. **Validation
-> item 6 remains open by design** — it requires an actual PR run on GitHub Actions, which this
-> pass does not perform, matching this repo's convention for manual/post-merge-only validation
-> steps (see Phase 15's item 2, Phase 27's item 7).
+> **Closing note (2026-12-28).** The `ci.yml` typecheck step and the TypeScript pin had already
+> landed in commit `75fae31` (the pin as an exact `5.9.3` in root `overrides`, not a
+> `devDependencies` range), and this entry was never updated. What this phase really adds is the
+> guard, `packages/core/tests/ci-workflow.test.ts`, brought over from PR #15 including its review
+> fixes. It rejects a missing, reordered, skipped or failure-swallowing typecheck step, and any
+> workspace without a `typecheck` script.
+> **Version deviation:** `1.11.4` was never cut. `main` had already reached `1.13.0`, so this ships
+> in Phase 32's `1.14.0`; item 5 was checked against that. Observed: 334 core + 231 desktop = 565.
 
 ---
 
-## Phase 29 — Done (Dashboard typography refresh: sleeker font + heading tracking, minor → 1.12.0)
+## Phase 30 — Done (Dashboard typography refresh: sleeker font + heading tracking, minor → 1.12.0)
 
-_Direct VPE request: the app's typography should read "more sleek." Today `packages/ui/globals.css`
-sets `--font-sans: var(--font-sans)` — a no-op that just falls through to Tailwind/shadcn's
-generic default sans stack (plain `ui-sans-serif, system-ui, sans-serif`, no explicit named font).
-Headings use default (0) letter-spacing. User-facing change to the `.exe` — **minor bump →
-`1.12.0`**, matching this repo's convention for visible UI changes (Phase 16, Phase 25)._
+> **Renumbered (2026-07-19):** this was Phase 29. It shipped as PR #16, but PR #16 merged into
+> `claude/loving-ramanujan-lw27lw`, a branch that forked from `main` *before* Phase 27/28's crash fix
+> — not into `main` itself. So none of this work was actually on `main` yet, even after PR #16
+> merged. Renumbered to Phase 30, after the real Phase 28 fix and the already-queued Phase 29
+> (typecheck gate), so the version sequence stays monotonic (`1.11.3` → `1.11.4` → `1.12.0`).
+> **Landed (2026-07-19):** the code, its regression test, and the §5 doc update below were ported
+> from `claude/loving-ramanujan-lw27lw` onto a fresh branch off current `main` (picking up the
+> Phase 28 crash fix) — deliberately *not* by merging that branch wholesale, since it also carries
+> an independent, differently-numbered implementation of the typecheck-gate phase (its own
+> "Phase 28", at `1.11.3` — a version already used by this repo's real Phase 28) and an unrelated
+> Phase 30 CSV-export spec addition. Only the typography-specific files (`packages/ui/globals.css`,
+> `DashboardHeader.tsx`, `card.tsx`, `MemberDetailView.tsx`, the new
+> `packages/core/tests/typography-refresh.test.ts`, and this section of `ui-design-react.md`) were
+> carried over; `auth.ts`/`auth.test.ts` on that branch were left behind (stale, pre-Phase-28).
+
+_Direct VPE request: the app's typography should read "more sleek." Before this phase,
+`packages/ui/globals.css` set `--font-sans: var(--font-sans)` — a no-op that just fell through to
+Tailwind/shadcn's generic default sans stack (plain `ui-sans-serif, system-ui, sans-serif`, no
+explicit named font). Headings used default (0) letter-spacing. User-facing change to the `.exe` —
+**minor bump → `1.12.0`**, matching this repo's convention for visible UI changes (Phase 16,
+Phase 25)._
 
 > **Sizes stay put — this is a family/spacing change, not a rescale.** §8 of
 > `specs/ui-design-react.md` calls the current dense rhythm (`~0.4rem 0.75rem` cell padding,
 > `0.875rem`/14px body text) load-bearing for a data tool the VPE scans quickly. Nothing in this
-> phase should change any Tailwind text-size class (`text-2xl`, `text-sm`, `text-xs`, …) — the
-> "sleeker" read comes from the font family and heading letter-spacing below. If an item below
-> turns out to need a size change to look right, stop and flag it rather than silently rescaling.
+> phase changes any Tailwind text-size class (`text-2xl`, `text-sm`, `text-xs`, …) — the "sleeker"
+> read comes from the font family and heading letter-spacing below.
 
-- [x] **(item 1) Font family.** Change `packages/ui/globals.css`'s `--font-sans` from the
-      self-referential no-op to an explicit, offline-safe stack: lead with each OS's newer,
-      more refined native UI font — `"Segoe UI Variable"` (Windows 11 — this app's primary
-      platform — noticeably crisper/more geometric than classic Segoe UI), then `-apple-system` /
-      `BlinkMacSystemFont` (macOS), then `"Inter"` (in case installed), falling back to
-      `ui-sans-serif, system-ui, sans-serif` so any other machine still renders correctly.
-      Deliberately **no bundled/self-hosted font file** — this is an offline Electron app with no
-      CDN access at runtime, and every entry in the stack is either OS-native or degrades
-      gracefully, so there is no font asset to vendor, license, or wire into the
-      `electron-builder`/`electron-vite` asset pipeline. Add `antialiased` to the existing
-      `html { @apply font-sans; }` rule for crisper rendering at this app's small (12–14px) body
-      sizes.
-- [x] **(item 2) Heading letter-spacing.** Add `tracking-tight` to the two heading roles only:
+- [x] **(item 1) Font family.** `packages/ui/globals.css`'s `--font-sans` is now an explicit,
+      offline-safe stack: `"Segoe UI Variable"` (Windows 11 — this app's primary platform —
+      noticeably crisper/more geometric than classic Segoe UI), then `-apple-system` /
+      `BlinkMacSystemFont` (macOS), falling back to `ui-sans-serif, system-ui, sans-serif`.
+      **Deviation from the original plan:** the planned `"Inter"` fallback entry was dropped
+      before landing (caught in PR #16's own review) — this app bundles no font files, and Inter
+      isn't a stock system font on Windows or macOS, so it could never actually resolve; keeping
+      it would have been a dead, misleading entry in the stack. Every remaining entry is OS-native
+      and reachable on a real machine — no font asset vendored, licensed, or wired into the
+      `electron-builder`/`electron-vite` pipeline. `html { @apply font-sans antialiased; }` adds
+      `antialiased` for crisper rendering at this app's small (12–14px) body sizes.
+- [x] **(item 2) Heading letter-spacing.** `tracking-tight` added to the two heading roles:
       `DashboardHeader`'s `<h1>`, `MemberDetailView`'s `<h1>`, and the shared `CardTitle` primitive
-      (`packages/ui/components/ui/card.tsx`) so every `Card` — error, empty, "Member not found" —
-      picks it up automatically without per-usage edits. Leave body text, table cells, and badges
-      at default tracking; tight tracking only reads well at the larger/heavier weights headings
-      use, per the `ui-ux-designer` review this item should get before landing.
-- [x] **Update `specs/ui-design-react.md` §5 (Typography) once implemented** — it currently
-      documents "no custom stack" and "no custom [letter-spacing] values are set anywhere," which
-      will no longer be true. Update the font-family paragraph and the type-roles table's H1/card-
-      title rows to describe the shipped stack and `tracking-tight`, dated to this phase, following
-      the same "documentation of what shipped" convention the rest of §5 already uses — do not
-      pre-edit that spec before the code change lands (traceability: spec documents shipped state,
-      this roadmap entry documents planned state).
-- [x] **Version bump:** minor-bump every workspace `package.json` `version` to `1.12.0`; after
-      validation, tag `v1.12.0` (or let the merge-to-`main` automation cut it).
+      (`packages/ui/components/ui/card.tsx`), so every `Card` — error, empty, "Member not found" —
+      picks it up automatically. **Follow-on finding (also caught in PR #16 review):** `CardTitle`
+      drops to `text-sm` (body-text size) via `group-data-[size=sm]/card:text-sm` when its parent
+      `Card` is rendered `size="sm"` — at that size it reads as body text, not a heading, so a
+      matching `group-data-[size=sm]/card:tracking-normal` override was added to reset tracking
+      there too, keeping "tight tracking only at heading weights" intact. No call site used
+      `size="sm"` at the time, so this was a latent-only inconsistency, never a visible regression.
+      Body text, table cells, and badges are untouched.
+- [x] **Update `specs/ui-design-react.md` §5 (Typography)** — the font-family paragraph and the
+      type-roles table's H1/card-title rows now describe the shipped stack and `tracking-tight`,
+      dated to this phase, following the same "documentation of what shipped" convention the rest
+      of §5 already uses.
+- [x] **Tests.** `packages/core/tests/typography-refresh.test.ts` (14 tests, ported and renumbered
+      from PR #16 to reference Phase 30): pins the font stack (present, not the old self-referential
+      no-op, no unreachable `"Inter"` entry), pins `antialiased`, and pins `tracking-tight` on all
+      three heading sites plus their unchanged size classes — each with a negative control against
+      the exact pre-phase fixture content, and a reformatting-tolerance check so a routine Prettier
+      re-wrap can't false-fail the guard.
+- [x] **Version bump:** minor-bumped every workspace `package.json` `version` to `1.12.0`.
 
 **Validation:**
 1. [x] `grep -n '"Segoe UI Variable"' packages/ui/globals.css` — the new font stack is set (not
-   the old self-referential `var(--font-sans)` no-op).
+   the old self-referential `var(--font-sans)` no-op); no `"Inter"` entry present.
 2. [x] `grep -rn "tracking-tight" packages/ui/components/DashboardHeader.tsx
    apps/desktop/src/renderer/views/MemberDetailView.tsx packages/ui/components/ui/card.tsx` — all
    three heading sites present.
 3. [x] No `text-2xl|text-base|text-sm|text-xs` class anywhere in `packages/ui` or
-   `apps/desktop/src/renderer` changed value (a `git diff` size-class check) — confirms the
+   `apps/desktop/src/renderer` changed value (confirmed by inspection of the ported diff) — the
    "sizes stay put" constraint held.
-4. [x] `npm test` green (floor: the Phase 28 count) — no unit test should assert on
-   `font-family`/`tracking` strings, so this should be a no-regression change; `npm run typecheck
-   --workspaces --if-present`, `npm run lint`, and `npm run format:check` all clean.
+4. [x] `npm test` green: **286 core + 206 desktop = 492**, up 14 core tests from the Phase 28 floor
+   of 478 (`packages/core/tests/typography-refresh.test.ts`'s 14 tests; desktop is unchanged since
+   this phase touches no desktop-only logic, only `apps/desktop/src/renderer/**` markup already
+   covered indirectly). `npm run typecheck --workspaces --if-present`, `npm run lint`, and `npm run
+   format:check` all clean.
 5. [x] `grep -h '"version"' package.json packages/*/package.json apps/*/package.json` — all read
    `1.12.0`.
 6. [x] `specs/ui-design-react.md` §5 updated to describe the shipped font stack and
@@ -2318,28 +2415,86 @@ Headings use default (0) letter-spacing. User-facing change to the `.exe` — **
 7. [ ] **Manual (user):** open the dashboard and member-detail views and confirm the headings and
    body text read visibly "sleeker" — refined font rendering, slightly tighter page/card titles —
    with no layout shift, truncation, or overflow regression anywhere §8's dense table rows appear.
-
-> **Note:** Validation item 4's checklist text predicted "no unit test should assert on
-> `font-family`/`tracking` strings" — that did **not** hold in the end. A new structural-guard
-> test, `packages/core/tests/typography-refresh.test.ts` (11 cases), was added to pin the shipped
-> font stack and all three `tracking-tight` additions against regression, mirroring the
-> `ci-workflow.test.ts`/`release-workflow.test.ts` pattern: it asserts the shipped shape on the
-> real files, then proves those assertions aren't vacuously true with negative-control fixtures
-> reproducing the exact pre-Phase-29 `globals.css` and heading markup (self-referential
-> `--font-sans: var(--font-sans)`, no `antialiased`, no `tracking-tight`) — each of which the
-> positive assertions correctly reject. The "sizes stay put" constraint (item 3 above) held with
-> no exceptions: no `text-2xl`/`text-base`/`text-sm`/`text-xs` class changed anywhere; the new
-> test's negative controls double as proof, pinning `text-2xl font-semibold` and
-> `text-base leading-snug font-medium` as unchanged alongside the added `tracking-tight`. `npm test`
-> reproduced **492/492** total (290/290 core — up from 279 before this phase, the new file's 11
-> cases — and 202/202 desktop, unchanged), `npm run typecheck --workspaces --if-present`,
-> `npm run lint`, and `npm run format:check` all clean. **Validation item 7 remains open by
-> design** — it requires a human looking at the rendered app, matching this repo's convention for
-> manual/user-only validation steps (see Phase 27's item 7, Phase 28's item 6).
+   **Not yet performed — requires a real rebuild and a human eye.**
 
 ---
 
-## Phase 30 — Done (Export the club progress summary as a CSV report, minor → 1.13.0)
+## Phase 31 — Done (Show the app version in the title, so bug reports name a build, minor → 1.13.0)
+
+_Direct VPE request: when something isn't working, there is currently no on-screen way for a user
+to tell which build they're running — the OS window title bar and the in-app dashboard heading both
+read a bare "Toastmasters Dashboard" regardless of version. Bug reports so far have had to guess the
+version from the installer filename, if it's still around. This phase surfaces the version — read
+live from the packaged app, never hand-typed — in both places a user would naturally screenshot or
+read off when reporting a problem. User-facing change to the `.exe` — **minor bump → `1.13.0`**,
+matching this repo's convention for visible UI changes (Phase 16, Phase 25, Phase 30)._
+
+> **Source of truth: `app.getVersion()`, not a hand-maintained constant.** Electron's `app.getVersion()`
+> reads straight from the packaged app's own `package.json` (`apps/desktop/package.json`, bumped every
+> phase already) — so this display can never drift out of sync with the version the release workflow
+> tags and the installer filename carries. No renderer-side hardcoded string, no build-time constant to
+> remember to update.
+
+- [x] **(item 1) New IPC channel: `GET_APP_VERSION`.** Add `IPC.GET_APP_VERSION` to
+      `apps/desktop/src/shared/ipc.ts` and a `getAppVersion(): Promise<IpcResult<string>>` method to
+      `ToastmastersBridge`, following the exact shape every other bridge method already uses (so
+      `main-ipc.test.ts`'s "registers a handler for every declared channel" guard picks it up for
+      free). `main/index.ts` registers it via the existing `handleAuth` helper (no `core` needed,
+      same as `AUTH_STATUS`) returning `{ ok: true, data: app.getVersion() }`. `preload/index.ts`
+      bridges it the same way as every other call; `renderer/lib/api.ts` adds a plain
+      `getAppVersion(): Promise<string>` wrapper via the existing `unwrap()` helper.
+- [x] **(item 2) Window title bar.** `App.tsx` fetches the version once on mount (alongside its
+      existing app-lifetime state) and sets `document.title = "Toastmasters Dashboard v" + version`.
+      Electron syncs the native `BrowserWindow` title to `document.title` automatically (no listener
+      currently prevents that default in `main/index.ts`), so this alone updates the OS
+      title bar/taskbar entry with no main-process change beyond item 1's IPC handler. Applies
+      regardless of which view (dashboard or member-detail) is showing — the title does not change
+      per-screen, matching the current static behaviour otherwise.
+- [x] **(item 3) Dashboard heading.** `DashboardHeader` (`packages/ui/components/DashboardHeader.tsx`)
+      gains an optional `appVersion?: string | null` prop (same "optional slot, may not have loaded
+      yet" idiom as `authControl`/`themeControl`) and renders it as a small muted suffix next to the
+      `<h1>Toastmasters Dashboard</h1>` text — e.g. `v1.13.0` in `text-sm font-normal
+      text-muted-foreground`, not the heading's own large/bold weight, so it reads as metadata, not
+      part of the title itself. Renders nothing extra when `appVersion` is `null`/`undefined` (initial
+      load, or a future consumer with nothing to show) — no layout shift once it resolves given how
+      small the added text is. `App.tsx` threads the fetched version down through `DashboardView`
+      (which gains the same optional prop) to `DashboardHeader`; `MemberDetailView` needs no change,
+      since it has its own unrelated `<h1>` (the member's name) and no "Toastmasters Dashboard" text.
+- [x] **Tests.** All four files updated exactly as planned, plus two adversarial cases beyond the
+      original plan: `App.test.tsx` also proves the negative — no version suffix and the default
+      `document.title` untouched while `getAppVersion()` is still pending — and
+      `DashboardHeader.test.tsx` pins the suffix's muted, non-heading styling (`text-muted-foreground`
+      + `font-normal`) so it can't quietly gain the heading's own bold weight later.
+      - `main-ipc.test.ts`: `app.getVersion` mocked (`"9.9.9-test"`); new case asserts
+        `GET_APP_VERSION` resolves `{ ok: true, data: "9.9.9-test" }`.
+      - `preload.test.ts`: both literal counts bumped eleven → twelve; `getAppVersion` added to the
+        expected function list; new case asserts it invokes `IPC.GET_APP_VERSION`.
+      - `DashboardHeader.test.tsx`: 4 new cases — suffix renders when set, omitted when `null`,
+        omitted when undefined entirely, and styling assertion above.
+      - `App.test.tsx`: `getAppVersion` added to the `../lib/api` mock (default-resolves
+        `"1.13.0-test"` in `beforeEach`); 2 new cases — heading suffix + `document.title` both land
+        once the mock resolves, and neither does while it's still pending.
+- [x] **Version bump:** minor-bumped every workspace `package.json` `version` to `1.13.0`.
+
+**Validation:**
+1. [x] `grep -n "GET_APP_VERSION" apps/desktop/src/shared/ipc.ts apps/desktop/src/main/index.ts
+   apps/desktop/src/preload/index.ts apps/desktop/src/renderer/lib/api.ts` — the channel is declared
+   and wired at all four layers.
+2. [x] `npm test` green: **286 core + 214 desktop = 500**, up 8 desktop tests from the Phase 30 floor
+   of 206 (1 new case in `main-ipc.test.ts`, 1 in `preload.test.ts`, 4 in `DashboardHeader.test.tsx`,
+   2 in `App.test.tsx` — the two literal-count assertions in `preload.test.ts` were edited in place,
+   not added, so they don't contribute to the delta). `npm run typecheck --workspaces --if-present`,
+   `npm run lint`, and `npm run format:check` all clean.
+3. [x] `grep -h '"version"' package.json packages/*/package.json apps/*/package.json` — all read
+   `1.13.0`.
+4. [ ] **Manual (user):** open the built `.exe`, confirm the OS window title bar/taskbar entry reads
+   "Toastmasters Dashboard v1.13.0" (or whatever version was actually built), and the dashboard
+   heading shows the same version as a small muted suffix next to "Toastmasters Dashboard" — not
+   competing visually with the heading itself. **Not yet performed — requires a real rebuild.**
+
+---
+
+## Phase 32 — Done (Export the club progress summary as a CSV report, minor → 1.14.0)
 
 _The tool's stated purpose is **weekly/monthly reporting** (README), but today the only export is
 the **raw TI membership CSV** (`DOWNLOAD_MEMBERSHIP_CSV`, the "Membership CSV" button) — the
@@ -2348,7 +2503,19 @@ progress update with the club/area/district the VPE currently has to eyeball the
 retype it. This phase adds a one-click **"Export progress report"** that saves the dashboard's own
 derived summary (member, title, pathway, next level, projects remaining, status) as a CSV the VPE
 can drop into an email or spreadsheet. User-facing change to the `.exe` — **minor bump →
-`1.13.0`**, matching this repo's convention for visible new features (Phase 16, Phase 20)._
+`1.14.0`**, matching this repo's convention for visible new features (Phase 16, Phase 20)._
+
+> **Renumbered on reconciliation (2026-12-28):** built as "Phase 30" at 1.13.0 in PR #17, on a
+> branch that forked before the Phase 27/28 login fixes and never reached `main`. `main` has since
+> used Phase 30 (typography), Phase 31 (version in title) and 1.13.0, so this lands as Phase 32 at
+> 1.14.0. Test counts quoted in the plan and closing note below are PR #17's own; the reconciled
+> tree's counts are in validation item 5. PR #16's branch also carries an unimplemented competing
+> spec for the same feature ("Export the member overview as CSV"); it was not adopted.
+>
+> **Fixed during reconciliation:** the suggested filename used the UTC date, so an export near
+> midnight was named a day off; it now uses the local date. The tester also added an integration
+> test (`apps/desktop/tests/progress-export-integration.test.tsx`) running renderer to SQLite with
+> only Electron faked.
 
 > **Finding (grounds the scope — read directly off the code, not assumed):** the derived summary
 > already exists as a transport-agnostic read-model — `listMembers()`
@@ -2418,8 +2585,8 @@ can drop into an email or spreadsheet. User-facing change to the `.exe` — **mi
   CSV contains. In `apps/desktop/USER_GUIDE.md`, add a numbered step under the reporting/export
   section: click **Export report**, choose where to save, open the CSV in Excel/Sheets for the
   weekly/monthly update.
-- [x] **Version bump:** minor-bump every workspace `package.json` `version` to `1.13.0`; after
-  validation, tag `v1.13.0` (or let the merge-to-`main` automation cut it).
+- [x] **Version bump:** minor-bump every workspace `package.json` `version` to `1.14.0`; after
+  validation, tag `v1.14.0` (or let the merge-to-`main` automation cut it).
 
 **Validation:**
 1. [x] `grep -n "buildProgressReportCsv" packages/core/queries.ts` — the serializer exists and is
@@ -2432,11 +2599,11 @@ can drop into an email or spreadsheet. User-facing change to the `.exe` — **mi
 4. [x] A unit test proves the serializer's row-per-pathway shape, the status-label mapping, and
    comma/quote escaping (RFC-4180); a `main-ipc` test proves the no-data paths return an error
    `IpcResult` without opening a save dialog and the happy path writes the CSV and returns the path.
-5. [x] `npm test` green (floor: the Phase 29 count, 492 — 290 core + 202 desktop) plus the new
-   cases — observed 517 (302 core + 215 desktop); `npm run typecheck --workspaces --if-present`,
+5. [x] `npm test` green: 334 core + 231 desktop = 565 on the reconciled tree (PR #17 itself
+   observed 517 before its review fixes); `npm run typecheck --workspaces --if-present`,
    `npm run lint`, and `npm run format:check` all clean.
 6. [x] `grep -h '"version"' package.json packages/*/package.json apps/*/package.json` — all read
-   `1.13.0`.
+   `1.14.0`.
 7. [ ] **Manual (user):** with real data loaded, click **Export report**, save the CSV, and open it
    in a spreadsheet — confirm one row per member-pathway, readable status labels, and that a member
    or pathway name containing a comma stays in a single column (escaping held). Confirm the button is
@@ -2453,3 +2620,254 @@ can drop into an email or spreadsheet. User-facing change to the `.exe` — **mi
 > clean. **Validation item 7 remains open by design** — it requires a human looking at the
 > rendered app, matching this repo's convention for manual/user-only validation steps (see
 > Phase 27's item 7, Phase 28's item 6, Phase 29's item 7).
+
+---
+
+## Phase 33 — Not started (Fix: finished/advanced members mislabeled "Not Started" in the status badge and progress report, patch → 1.14.1)
+
+_The dashboard status badge and the Phase 32 progress-report CSV both read a member's status
+from `computeStatus` (`packages/core/queries.ts:114`). Its final fallback returns `"not-started"`
+whenever no project in the **current** level is done — with no check for levels the member has
+already approved. So a member who has approved Levels 1–5 and is only awaiting Path Completion is
+labelled **Not Started**, and so is anyone who finished an earlier level but hasn't yet started the
+next level's projects. Reproduced by the tester — the exported row reads
+`A B,a@b.c,DL5,Dynamic Leadership,Path Completion,0,Not Started`. This is a data-accuracy defect —
+the opposite of the mission's "fast, **accurate** snapshot" (`specs/mission.md`) — predating this
+branch and affecting both the badge and the just-shipped report. Correctness fix, no new feature —
+**patch bump → `1.14.1`** (Phase 27/28 precedent for bug-fix patches)._
+
+> **Finding (verified by reading the code, not assumed):** `listMembers`
+> (`packages/core/queries.ts:197`) computes `projectsDone`/`projectsTotal`/`remaining` only when
+> `nextLevel !== "Completed" && nextLevel !== "Path Completion"`, so a Path-Completion-pending
+> member reaches `computeStatus` with all three at `0`; `computeStatus` then falls through every
+> branch to `return "not-started"`. `nextLevelFromFlags` (`packages/core/helpers/pathway.ts:53`)
+> returns `"Level 1"` **only** when no level is approved, `"Level 2".."Level 5"` once earlier
+> levels are approved, and `"Path Completion"` once all five are — so "has the member approved any
+> level?" is already derivable from `nextLevel` alone, with no new data or query. The fix is local
+> to `computeStatus` plus the test suites that pin it; the project-count block is **not** touched,
+> so the CSV's numeric "Projects Remaining" column is unchanged.
+
+- [ ] **Fix `computeStatus` (`packages/core/queries.ts`).** A member is `"not-started"` only when
+      they have **no approved level** and have done no projects in the first level — i.e.
+      `nextLevel === "Level 1" && projectsDone === 0`. Add a guard so that when `nextLevel !== "Level 1"`
+      (at least one level approved) and no earlier branch matched, the status is `"in-progress"`,
+      not `"not-started"`. The `"completed"`, `"ready"` (level done, awaiting approval), and
+      `"close"` (1 project left) branches are unchanged. Net effect: Path-Completion-pending members
+      and "approved an earlier level, next level not yet started" members both become
+      `"in-progress"`; a genuinely untouched member (no levels, no projects) stays `"not-started"`.
+- [ ] **Decision — Path Completion maps to `"in-progress"`, not a new status.** Do **not** add an
+      enum value to `PathwaySummary["status"]` (`queries.ts:69`) — that would ripple into every
+      badge colour in `MemberTable`/`LevelAccordion`, the `STATUS_LABELS` map (`queries.ts:307`),
+      and the Phase 32 serializer, well beyond a bug fix. Do **not** expand the project-count block
+      to compute Path Completion projects here (it would change the exported "Projects Remaining"
+      numbers for those members) — recorded as an open question below.
+- [ ] **Tests with negative controls (`packages/core/tests`, mirror the existing `queries` test
+      style).** Assert: (a) a Levels-1–5-approved, Path-Completion-pending member resolves to
+      `"in-progress"`, with a **negative control** that the pre-fix code returned `"not-started"` for
+      the same fixture (the exact reproduced bug); (b) a member who approved Levels 1–2 but has done
+      0 projects in Level 3 resolves to `"in-progress"`, not `"not-started"`; (c) a member with no
+      approved level and no projects **still** resolves to `"not-started"` (proves the fix doesn't
+      over-correct); (d) the existing `"ready"`/`"close"`/`"completed"` paths are unchanged. Extend
+      the `buildProgressReportCsv` test (`queries.ts:370`) so the Status column for the reproduced
+      Path-Completion fixture reads `In Progress`, not `Not Started`.
+- [ ] **Version bump:** patch-bump every workspace `package.json` `version` to `1.14.1`.
+
+**Validation:**
+
+1. [ ] `grep -n "not-started" packages/core/queries.ts` — the fallback is now guarded by a
+   `nextLevel === "Level 1"` (no-approved-level) condition, not an unconditional return.
+2. [ ] `npm test` green (floor: the Phase 32 count, 565 — 334 core + 231 desktop) including the new
+   `computeStatus` cases and their negative control, which must fail against the pre-fix source.
+3. [ ] `npm run typecheck --workspaces --if-present`, `npm run lint`, and `npm run format:check` all
+   clean.
+4. [ ] `grep -h '"version"' package.json packages/*/package.json apps/*/package.json` — all read
+   `1.14.1`.
+5. [ ] **Manual (user):** with real data loaded, confirm a member awaiting only Path Completion
+   shows the **In Progress** badge (not **Not Started**) on the dashboard, and the exported progress
+   report's Status column reads `In Progress` for that row.
+
+> **Open questions (nobody available to answer — decisions recorded, left for the VPE):**
+> - Should a Path-Completion-pending member (all five levels approved) get a more celebratory /
+>   near-done status than plain `"in-progress"` — e.g. reusing `"ready"`, or a distinct
+>   "Path Completion pending" badge — and should `listMembers` compute the actual Path Completion
+>   project counts so its "Projects Remaining" column and status are exact rather than `0`/inferred?
+>   Deferred: it needs VPE input on wording and would change the Phase 32 CSV's numeric column for
+>   those members. Decided here in favour of the minimal, strictly-more-accurate `"in-progress"` fix.
+> - Status is derived purely from level-approval flags + current-level project counts; it does not
+>   consider project completions in **already-approved** levels. Out of scope for this fix.
+
+---
+
+## Phase 34 — Not started (Export "What changed" as a CSV report, minor → 1.15.0)
+
+_The tool's headline purpose is **weekly/monthly reporting** (`README.md`), and the content of a
+weekly/monthly update is *what changed since last time* — who advanced a level, who joined, who
+left, whose membership status changed. That data already exists and is shown on screen by the
+"What changed?" panel (`DiffSection`, mounted at
+`apps/desktop/src/renderer/views/DashboardView.tsx:315`, backed by `getDiff` → `DiffResult`,
+`packages/core/queries.ts:294`), but there is **no way to export it** — the only exports are the raw
+TI roster (`DOWNLOAD_MEMBERSHIP_CSV`) and the full current summary (`DOWNLOAD_PROGRESS_CSV`,
+Phase 32). To share "what changed" the VPE must read the panel and retype it. This phase adds a
+one-click **"Export changes"** that saves the diff as a CSV, completing the export trio (raw roster
+/ current summary / what-changed) the reporting mission calls for. User-facing feature —
+**minor bump → `1.15.0`** (Phase 20/32 precedent). This exports the snapshot **diff**, which is
+distinct from — and must not be confused with — PR #16's un-adopted "member overview CSV" (that was
+the roster/summary, already shipped as Phase 32)._
+
+> **Finding (verified by reading the code):** this is a **new serializer plus a parallel copy of the
+> established Phase 32 download path**, not new architecture. The serializer reuses the existing
+> `csvField`/`csvRow` helpers (`packages/core/queries.ts:341-354`) — RFC-4180 escaping, the OWASP
+> CSV-injection guard, the UTF-8 BOM, and `\r\n` line endings — exactly as `buildProgressReportCsv`
+> does. `DiffResult` (`queries.ts:107`) is
+> `{ progress: { older, newer, changes[] }, membership: { older, newer, joined[], left[], statusChanged[] } }`
+> (row shapes in `packages/core/helpers/db.ts:225-258`); `getDiff` returns `SNAPSHOT_MISSING` when
+> fewer than two snapshots exist in either table (`queries.ts:298`). The IPC/handler/preload/button
+> path mirrors `DOWNLOAD_PROGRESS_CSV` one-for-one (`apps/desktop/src/shared/ipc.ts:25`,
+> `src/main/index.ts:195`, `src/preload/index.ts:21`, `DashboardView.tsx:353`), and the new
+> serializer is re-exported through `apps/desktop/src/main/core.ts:33` alongside
+> `buildProgressReportCsv`. No new scraper, no `better-sqlite3` change.
+
+- [ ] **(item 1) Core serializer.** Add `buildDiffReportCsv(diff: DiffResult): string` to
+      `packages/core/queries.ts`, exported from the **existing** `@toastmasters/core/queries` subpath
+      (no `exports`-map change, so no `workspace.test.ts` guard change). Emit one flat CSV with a
+      header row and these exact columns: `Category, Name, Email, Pathway, Detail`. One row per
+      change: `Advanced` (from `progress.changes` — `Name` = `firstName + " " + lastName`,
+      `Pathway` = `pathName`, `Detail` = gained levels joined with `"; "`), `Joined`/`Left` (from
+      `membership.joined`/`left` — `Name`/`Email`/status from the row, `Pathway` blank, `Detail` = the
+      member's status), and `Status Change` (from `membership.statusChanged` — `Detail` =
+      `"<old> → <new>"`). Reuse `csvField`/`csvRow`, the UTF-8 BOM, and `\r\n` endings.
+- [ ] **Decision — always produce a file, even for a quiet period.** When the diff has zero changes
+      in every category, still emit the header-only CSV (a dated, shareable "nothing changed this
+      period" artifact) rather than erroring. `SNAPSHOT_MISSING` (fewer than two snapshots) is the
+      only no-dialog error path — see item 2.
+- [ ] **(item 2) Main handler + IPC.** Add `IPC.DOWNLOAD_DIFF_CSV` (`apps/desktop/src/shared/ipc.ts`)
+      and `downloadDiffCsv(): Promise<IpcResult<string | null>>` on `ToastmastersBridge`, mirroring
+      `downloadProgressCsv`. Handler in `src/main/index.ts`: call `core.getDiff()`; if `!ok` return
+      `fromQuery(result)` (so `SNAPSHOT_MISSING` toasts "No data yet" with **no** save dialog);
+      otherwise serialize via `buildDiffReportCsv` (re-exported through `src/main/core.ts`),
+      `showSaveDialog` with a default filename `whats-changed-<YYYY-MM-DD>.csv` built from **local**
+      date parts (reuse the Phase 32 handler's local-date construction in `src/main/index.ts` — do
+      **not** use `toISOString()`, which is a day off near midnight), write the file, return the path.
+      Wire it into `src/preload/index.ts` exactly as `downloadProgressCsv`.
+- [ ] **(item 3) Renderer button.** Add `downloadDiffCsv()` to
+      `apps/desktop/src/renderer/lib/api.ts` (mirror `downloadProgressCsv`) and a `handleDownloadDiffCsv`
+      in `DashboardView.tsx` (success toast `Saved to <path>`, no toast on cancel/`null`, error toast
+      on throw). Surface it via a new **optional** `diffCsvControl?: React.ReactNode` slot on
+      `DashboardHeader` (`packages/ui/components/DashboardHeader.tsx`), rendered in the same utility
+      button group as `membershipCsvControl`/`progressCsvControl` (around line 145), following the
+      `authControl`/`themeControl`/`progressCsvControl` precedent so no other consumer is affected.
+      Label "Export changes" with a `lucide-react` icon, `variant="outline" size="sm"`.
+- [ ] **(item 4) Tests with negative controls.** Unit-test `buildDiffReportCsv` in
+      `packages/core/tests`: header present; an `Advanced` row with multiple gained levels joined by
+      `"; "`; `Joined`/`Left`/`Status Change` rows mapped correctly; **escaping** of a pathway/name
+      containing a comma and one containing a double-quote (RFC-4180, with a negative control
+      asserting an unescaped join would differ); a zero-change diff yields header-only output. Add a
+      `main-ipc.test.ts` case (mock `getDiff` + `dialog.showSaveDialog`): the `SNAPSHOT_MISSING` path
+      returns an error `IpcResult` **without** opening a dialog, and the happy path writes the CSV and
+      returns the path. Extend `preload.test.ts` to assert the bridge exposes `downloadDiffCsv` (bump
+      its literal count assertions).
+- [ ] **(item 5) Docs.** Add a short "Changes report download" bullet to `README.md`'s Dashboard
+      section (beside "Progress report download") describing the columns, and a numbered step to
+      `apps/desktop/USER_GUIDE.md`'s export section (click **Export changes**, choose where to save,
+      open in Excel/Sheets).
+- [ ] **Version bump:** minor-bump every workspace `package.json` `version` to `1.15.0`.
+
+**Validation:**
+
+1. [ ] `grep -n "buildDiffReportCsv" packages/core/queries.ts apps/desktop/src/main/core.ts` —
+   serializer exists and is re-exported to main.
+2. [ ] `grep -n "DOWNLOAD_DIFF_CSV" apps/desktop/src/shared/ipc.ts apps/desktop/src/main/index.ts apps/desktop/src/preload/index.ts`
+   — channel declared, handler registered, bridged; `downloadDiffCsv` is on `ToastmastersBridge` and
+   in `apps/desktop/src/renderer/lib/api.ts`.
+3. [ ] `grep -n "diffCsvControl" packages/ui/components/DashboardHeader.tsx apps/desktop/src/renderer/views/DashboardView.tsx`
+   — the optional slot exists and the renderer passes an "Export changes" button into it.
+4. [ ] `npm test` green (floor: the Phase 33 count, 565+) including the serializer escaping cases,
+   their negative control, and the `main-ipc` no-dialog-on-`SNAPSHOT_MISSING` case;
+   `npm run typecheck --workspaces --if-present`, `npm run lint`, and `npm run format:check` all clean.
+5. [ ] `grep -h '"version"' package.json packages/*/package.json apps/*/package.json` — all read
+   `1.15.0`.
+6. [ ] **Manual (user):** with at least two snapshots loaded, click **Export changes**, save, and
+   open the CSV — confirm one row per change with readable categories, that a comma-containing
+   name/pathway stays in one column, and that on a fresh install (one or zero snapshots) the button
+   toasts "No data yet" with no empty file dialog.
+
+> **Open questions (nobody available to answer — decisions recorded, left for the VPE):**
+> - The diff is always the two most **recent** snapshots per table, which may be two same-day
+>   refreshes rather than week-over-week — there is no snapshot picker. The exported filename carries
+>   only today's date, not the `older`→`newer` pair; surfacing or choosing the compared dates is
+>   deferred (would need a snapshot-selection UI). Decided: ship the two-most-recent diff as-is,
+>   matching the on-screen panel's existing behaviour.
+
+---
+
+## Phase 35 — Not started (One-click "Refresh all": run both scrapes in sequence, minor → 1.16.0)
+
+_`specs/mission.md` promises a snapshot "runnable in under a minute with **one command**" that
+replaces a "slow, click-heavy" workflow, and `README.md`'s typical workflow is "run both [progress
+and membership] before opening the dashboard." The CLI already supports this — `packages/core/index.ts`
+runs both services in sequence from a single `1 2` selection — but the shipped desktop app does not:
+the VPE must click **Refresh Progress**, watch it finish, then click **Refresh Membership** and watch
+again (`packages/ui/components/DashboardHeader.tsx:125-140`, two separate buttons;
+`apps/desktop/src/renderer/views/DashboardView.tsx:211,232`, two separate handlers). This phase adds a
+single **Refresh all** action that runs progress then membership back-to-back, so the non-technical
+weekly user clicks once and walks away. User-facing feature — **minor bump → `1.16.0`**._
+
+> **Finding (verified by reading the code):** only one refresh can run at a time — the main process
+> keeps a single module-level `currentRefreshController` and both buttons already disable together
+> (`apps/desktop/src/main/index.ts:104`; `isRefreshing` in `DashboardHeader.tsx:103`). So "Refresh
+> all" is a **renderer-level sequence** of the two existing IPC calls, not a new scraper or a new
+> concurrency model: run `refreshProgress()` to completion, then `refreshMembership()`, reusing the
+> existing `handleRefresh` orchestration (`src/main/index.ts:111`), the shared `REFRESH_LOG` console
+> stream, Cancel (`REFRESH_CANCEL`), and the auth-error/`CANCELLED` handling already in
+> `DashboardView.tsx:182-251`. No `packages/core` change and no new IPC channel are required.
+
+- [ ] **(item 1) Renderer sequence.** Add a `handleRefreshAll` in
+      `apps/desktop/src/renderer/views/DashboardView.tsx` that clears the log once, forces the console
+      open, then `await`s `refreshProgress()` followed by `refreshMembership()`. Reuse the existing
+      per-step toast + `reportRefreshError` logic; on an auth error or `CANCELLED` in the first step,
+      **stop** (do not start membership) and surface it with the existing copy. Reload the member
+      table and auth badge once at the end. Keep the two existing single-refresh handlers/buttons
+      as-is — **Refresh all** is additive, not a replacement.
+- [ ] **(item 2) Header control.** Add an `onRefreshAll: () => void` prop and a **Refresh all**
+      `Button` to `DashboardHeader` (`packages/ui/components/DashboardHeader.tsx`), grouped with the
+      two existing Refresh buttons, disabled whenever `isRefreshing` (same guard as the others) and
+      showing the spinner while either step runs. Decision: make **Refresh all** the primary of the
+      three (default variant) and keep the individual buttons secondary/outline, so the one-click
+      path is the obvious default while the granular controls remain for a targeted re-fetch.
+- [ ] **(item 3) Cancel semantics.** Because only one scrape runs at a time, the existing **Cancel**
+      button in the refresh console aborts whichever step is currently in flight. Decision: a cancel
+      during step 1 (progress) stops the whole sequence — do **not** auto-start membership after a
+      cancelled progress step. Confirm the `CANCELLED` branch in the sequence does not fall through
+      into membership.
+- [ ] **(item 4) Tests with negative controls (`apps/desktop/tests`, `@testing-library/react`,
+      mirror `DashboardView.test.tsx`/`App.test.tsx`).** Mock `refreshProgress`/`refreshMembership`
+      and assert: (a) **Refresh all** calls `refreshProgress` then `refreshMembership` in that order
+      (both invoked); (b) a `CANCELLED` or auth error from `refreshProgress` means `refreshMembership`
+      is **never** called (negative control — the exact "don't half-refresh then plough on" bug this
+      can introduce); (c) all three Refresh controls are disabled while the sequence runs; (d) the
+      table reload fires once after both steps succeed.
+- [ ] **(item 5) Docs.** Update `apps/desktop/USER_GUIDE.md`'s "Load your data" step to lead with
+      **Refresh all** (one click for both), keeping the individual buttons documented as the targeted
+      option; mirror the one-line change in `README.md` if it enumerates the buttons.
+- [ ] **Version bump:** minor-bump every workspace `package.json` `version` to `1.16.0`.
+
+**Validation:**
+
+1. [ ] `grep -n "Refresh all\|onRefreshAll" packages/ui/components/DashboardHeader.tsx apps/desktop/src/renderer/views/DashboardView.tsx`
+   — the control and handler exist.
+2. [ ] `npm test` green (floor: the Phase 34 count) including the ordering test and the negative
+   control that `refreshMembership` is not called after a cancelled/failed progress step;
+   `npm run typecheck --workspaces --if-present`, `npm run lint`, and `npm run format:check` all clean.
+3. [ ] `grep -nE "REFRESH_|DOWNLOAD_" apps/desktop/src/shared/ipc.ts` — unchanged (no new channel
+   added; this is a renderer-only sequence), and `git diff --stat` shows no `packages/core` change.
+4. [ ] `grep -h '"version"' package.json packages/*/package.json apps/*/package.json` — all read
+   `1.16.0`.
+5. [ ] **Manual (user):** click **Refresh all** once, confirm the console streams progress then
+   membership back-to-back, the table repopulates at the end, and clicking **Cancel** during the
+   progress step stops cleanly without starting the membership download.
+
+> **Open questions (nobody available to answer — decisions recorded, left for the VPE):**
+> - On a partial failure (progress succeeds, membership 401s because only the TI cookie expired), the
+>   sequence stops after reporting the membership error, but the progress snapshot is already saved —
+>   the table still reflects fresh progress. Decided acceptable (matches today's independent-refresh
+>   behaviour); no rollback of the progress snapshot.

@@ -386,5 +386,5 @@ export function buildProgressReportCsv(members: MemberSummary[]): string {
     }
   }
 
-  return "﻿" + lines.join("\r\n") + "\r\n";
+  return "\uFEFF" + lines.join("\r\n") + "\r\n";
 }

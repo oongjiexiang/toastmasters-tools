@@ -33,10 +33,36 @@ export const LOGIN_PARTITION = "persist:toastmasters";
 
 /** The genuine HTTPS login pages we send the user to. */
 export const TI_LOGIN_URL = "https://www.toastmasters.org/login";
+/**
+ * Base Camp login entry point — deliberately the app SPA host
+ * (`app.basecamp.toastmasters.org`), NOT the bare API host
+ * {@link BASECAMP_COOKIE_URL} we harvest from. This is load-bearing:
+ *
+ *   • The scraper authenticates against `basecamp.toastmasters.org/api/...` with
+ *     an *authenticated* `sessionid` cookie. That authenticated session is minted
+ *     by the Base Camp app (`app.basecamp.toastmasters.org`) completing its TI-SSO
+ *     handshake (a `login_refresh` XHR) once the TI window has logged the shared
+ *     partition in. Opening this host is what drives that handshake.
+ *   • Do NOT "simplify" this to `https://basecamp.toastmasters.org/`: that bare
+ *     host merely 302-redirects an unauthenticated visit to `toastmasters.org` and
+ *     leaves only an *anonymous* `sessionid` — which the window's navigation-capture
+ *     gate happily captures, so login "succeeds" but every scrape then fails
+ *     `HTTP 401/403`. (Regressed exactly this way in Phase 27's first attempt.)
+ *
+ * The blank-shell/i18n crash this SPA throws only happens on a *fresh,
+ * unauthenticated* partition; `runLoginFlow` opens this window second — after TI
+ * login — so it boots authenticated and renders, exactly as it did through 1.8.0.
+ * See Phase 27 in specs/roadmap.md.
+ */
 export const BASECAMP_LOGIN_URL = "https://app.basecamp.toastmasters.org/dashboard";
 
-/** The origins we read cookies back from after the user has authenticated. */
-const BASECAMP_COOKIE_URL = "https://basecamp.toastmasters.org/";
+/**
+ * The origins we read cookies back from after the user has authenticated.
+ * `BASECAMP_COOKIE_URL` is exported so a unit test can assert it stays a *different*
+ * host from {@link BASECAMP_LOGIN_URL} (the API host vs the SPA host — collapsing
+ * them is the Phase 27 anonymous-session regression).
+ */
+export const BASECAMP_COOKIE_URL = "https://basecamp.toastmasters.org/";
 const TI_COOKIE_URL = "https://www.toastmasters.org/";
 
 /** The subset of Electron's `Session["cookies"]` this module depends on. */
@@ -360,7 +386,15 @@ export function openLoginWindow(
       },
     });
 
-    const capture = buildCaptureSignal?.(win.webContents);
+    // Captured once, immediately after construction — `win.webContents` is a
+    // native getter that throws `TypeError: Object has been destroyed` once
+    // the window is closed (Phase 28: this is the exact crash that shipped
+    // in 1.11.2 and, undetected, again after Phase 27's incomplete fix). This
+    // reference stays valid for `.off()` calls in the `closed` handler below
+    // even after the window itself is gone.
+    const webContents = win.webContents;
+
+    const capture = buildCaptureSignal?.(webContents);
 
     let captured = false;
     let reloadCount = 0;
@@ -386,9 +420,9 @@ export function openLoginWindow(
     const safeReload = () => {
       if (win.isDestroyed()) return;
       const expected = safeOrigin(url);
-      const current = safeOrigin(win.webContents.getURL());
+      const current = safeOrigin(webContents.getURL());
       if (expected && current === expected) {
-        win.webContents.reload();
+        webContents.reload();
       } else {
         void win.loadURL(url);
       }
@@ -404,7 +438,7 @@ export function openLoginWindow(
         safeReload();
       }, FAILURE_GRACE_WINDOW_MS);
     };
-    win.webContents.on("console-message", onConsoleMessage);
+    webContents.on("console-message", onConsoleMessage);
 
     const onBeforeInput = (_event: unknown, input: Electron.Input) => {
       if (input.type !== "keyDown" || win.isDestroyed()) return;
@@ -412,13 +446,16 @@ export function openLoginWindow(
       const isReloadShortcut = (input.control || input.meta) && input.key.toLowerCase() === "r";
       if (isF5 || isReloadShortcut) safeReload();
     };
-    win.webContents.on("before-input-event", onBeforeInput);
+    webContents.on("before-input-event", onBeforeInput);
 
     win.once("closed", () => {
       capture?.cancel();
       clearGraceTimer();
-      win.webContents.off("console-message", onConsoleMessage);
-      win.webContents.off("before-input-event", onBeforeInput);
+      // Never `win.webContents` here — by the time "closed" fires, the
+      // window (and that native getter) is already destroyed. Use the
+      // reference captured before construction could ever complete.
+      webContents.off("console-message", onConsoleMessage);
+      webContents.off("before-input-event", onBeforeInput);
       resolve({ gaveUp: !captured && reloadCount >= MAX_AUTO_RELOADS });
     });
 

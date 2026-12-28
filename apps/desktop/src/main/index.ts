@@ -201,12 +201,16 @@ function registerIpcHandlers(): void {
     }
 
     const csv = core.buildProgressReportCsv(result.data.members);
+    // Local date, not toISOString()'s UTC one, which is a day off near midnight.
+    const now = new Date();
+    const today = [
+      now.getFullYear(),
+      String(now.getMonth() + 1).padStart(2, "0"),
+      String(now.getDate()).padStart(2, "0"),
+    ].join("-");
     const { canceled, filePath } = await dialog.showSaveDialog({
       title: "Save progress report",
-      defaultPath: join(
-        app.getPath("downloads"),
-        `progress-report-${new Date().toISOString().slice(0, 10)}.csv`,
-      ),
+      defaultPath: join(app.getPath("downloads"), `progress-report-${today}.csv`),
       filters: [{ name: "CSV", extensions: ["csv"] }],
     });
 
@@ -230,6 +234,8 @@ function registerIpcHandlers(): void {
     const status = await logOut(CREDENTIALS_FILE, session.fromPartition(LOGIN_PARTITION));
     return { ok: true, data: status };
   });
+
+  handleAuth(IPC.GET_APP_VERSION, async () => ({ ok: true, data: app.getVersion() }));
 }
 
 /** Runs the login flow from the menu, then reloads the focused window so the

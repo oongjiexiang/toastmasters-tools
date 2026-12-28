@@ -652,7 +652,7 @@ describe("getDiff", () => {
   });
 });
 
-// ── buildProgressReportCsv (Phase 30) ───────────────────────────────────────
+// ── buildProgressReportCsv (Phase 32) ───────────────────────────────────────
 
 describe("buildProgressReportCsv", () => {
   function pathwaySummary(overrides: Partial<PathwaySummary> = {}): PathwaySummary {
@@ -836,6 +836,24 @@ describe("buildProgressReportCsv", () => {
 
     expect(dataRow).toBe(
       "' =cmd|'/c calc'!A1,alice@example.com,PM1,Presentation Mastery,Level 2,2,In Progress",
+    );
+  });
+
+  it("neutralizes a formula-trigger character hidden behind a leading non-breaking space", () => {
+    const csv = buildProgressReportCsv([memberSummary({ name: "\u00A0=1+1" })]);
+    const dataRow = csv.split("\r\n")[1];
+
+    expect(dataRow).toBe(
+      "'\u00A0=1+1,alice@example.com,PM1,Presentation Mastery,Level 2,2,In Progress",
+    );
+  });
+
+  it("neutralizes and quotes a name starting with a bare carriage return", () => {
+    const csv = buildProgressReportCsv([memberSummary({ name: "\r=1+1" })]);
+    const dataRow = csv.split("\r\n")[1];
+
+    expect(dataRow).toBe(
+      '"\'\r=1+1",alice@example.com,PM1,Presentation Mastery,Level 2,2,In Progress',
     );
   });
 });

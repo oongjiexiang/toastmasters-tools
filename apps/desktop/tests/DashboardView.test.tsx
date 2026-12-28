@@ -334,7 +334,7 @@ describe("DashboardView — 'No data yet' empty-state copy branches on authStatu
   });
 });
 
-describe("DashboardView — 'Export Report' button, handleDownloadProgressCsv (Phase 30)", () => {
+describe("DashboardView — 'Export Report' button, handleDownloadProgressCsv (Phase 32)", () => {
   it("shows a 'Saved to <path>' success toast when the download resolves with a saved path", async () => {
     downloadProgressCsv.mockResolvedValue("/Users/vpe/Downloads/progress-report-2026-07-18.csv");
     renderDashboard();

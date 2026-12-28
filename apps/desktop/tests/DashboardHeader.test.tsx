@@ -32,7 +32,7 @@ function isoDaysAgo(days: number): string {
   return new Date(NOW.getTime() - days * 24 * 60 * 60 * 1000).toISOString();
 }
 
-function renderHeader(latestSnapshotAt: string | null) {
+function renderHeader(latestSnapshotAt: string | null, appVersion?: string | null) {
   render(
     <DashboardHeader
       memberCount={38}
@@ -42,6 +42,7 @@ function renderHeader(latestSnapshotAt: string | null) {
       onRefreshProgress={vi.fn()}
       onRefreshMembership={vi.fn()}
       membershipCsvControl={null}
+      appVersion={appVersion}
     />,
   );
 }
@@ -112,7 +113,7 @@ describe("DashboardHeader — data-freshness note next to the member count (Phas
   });
 });
 
-describe("DashboardHeader — progressCsvControl slot (Phase 30)", () => {
+describe("DashboardHeader — progressCsvControl slot (Phase 32)", () => {
   it("renders the progressCsvControl content when it is passed", () => {
     render(
       <DashboardHeader
@@ -157,5 +158,33 @@ describe("DashboardHeader — progressCsvControl slot (Phase 30)", () => {
 
     expect(screen.getByRole("button", { name: "Membership CSV" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Export Report" })).toBeInTheDocument();
+  });
+});
+
+describe("DashboardHeader — app version suffix next to the heading (Phase 31)", () => {
+  it("renders the version as a 'v<version>' suffix next to the title when provided", () => {
+    renderHeader(isoDaysAgo(3), "1.13.0");
+
+    expect(screen.getByText("v1.13.0")).toBeInTheDocument();
+  });
+
+  it("renders no version suffix when appVersion is null (not yet loaded) — negative control", () => {
+    renderHeader(isoDaysAgo(3), null);
+
+    expect(screen.queryByText(/^v\d/)).not.toBeInTheDocument();
+  });
+
+  it("renders no version suffix when appVersion is omitted entirely — negative control", () => {
+    renderHeader(isoDaysAgo(3));
+
+    expect(screen.queryByText(/^v\d/)).not.toBeInTheDocument();
+  });
+
+  it("keeps the version suffix in a muted, non-heading weight — it must not compete visually with the title", () => {
+    renderHeader(isoDaysAgo(3), "1.13.0");
+
+    const suffix = screen.getByText("v1.13.0");
+    expect(suffix.className).toContain("text-muted-foreground");
+    expect(suffix.className).toContain("font-normal");
   });
 });
