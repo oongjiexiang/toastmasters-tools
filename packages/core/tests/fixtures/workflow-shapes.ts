@@ -38,6 +38,7 @@ export interface WorkflowStep {
 
 export interface WorkflowJob {
   if?: string | boolean;
+  needs?: string | string[];
   "runs-on"?: string;
   steps?: WorkflowStep[];
   "continue-on-error"?: boolean | string;

@@ -24,9 +24,10 @@ interface CiWorkflow {
     push?: {
       branches?: string[];
     };
+    // `null` is how a bare `pull_request:` (every base branch) parses.
     pull_request?: {
       branches?: string[];
-    };
+    } | null;
   };
   jobs?: Record<string, WorkflowJob>;
 }
@@ -90,11 +91,15 @@ function assertCiWorkflowShape(workflow: CiWorkflow): void {
   // GitHub reports a job skipped by `if:` as successful, so a job-level
   // condition satisfies the required `test` check without running anything.
   expect(testJob?.if).toBeUndefined();
+  // Same hazard via `needs:`: if the job it depends on is skipped, so is this.
+  expect(testJob?.needs).toBeUndefined();
 
   // The gate only bites if it actually runs on PRs into main; an unasserted
   // trigger is a silent gap a future edit could drop without any assertion
   // here noticing.
-  expect(workflow.on?.pull_request?.branches).toContain("main");
+  // No `branches` filter means every base branch, main included.
+  expect(workflow.on).toHaveProperty("pull_request");
+  expect(workflow.on?.pull_request?.branches ?? ["main"]).toContain("main");
 
   const steps = testJob?.steps ?? [];
 
@@ -102,7 +107,7 @@ function assertCiWorkflowShape(workflow: CiWorkflow): void {
   expect(installStep).toBeDefined();
 
   // Phase 29: the typecheck gate must run the workspace-wide typecheck.
-  const typecheckStep = steps.find((step) => step.run?.includes("typecheck --workspaces"));
+  const typecheckStep = steps.find((step) => /\btypecheck\b.*--workspaces\b/.test(step.run ?? ""));
   expect(typecheckStep).toBeDefined();
 
   // Semantic checks on the invariant ("typecheck runs and its failure isn't
@@ -119,13 +124,13 @@ function assertCiWorkflowShape(workflow: CiWorkflow): void {
   // The step must invoke the typecheck, not merely mention it (`echo npm run
   // typecheck ...`), and nothing may follow it that replaces its exit code
   // (`; true`, `|| :`, `| cat`). Extra flags stay allowed.
-  expect(typecheckStep?.run?.trim()).toMatch(/^npm run typecheck --workspaces\b[^;|&\n]*$/);
+  expect(typecheckStep?.run?.trim()).toMatch(/^npm run typecheck\b[^;|&\n]*$/);
 
   const testStep = steps.find((step) => step.run?.includes("npm test") && step !== typecheckStep);
   expect(testStep).toBeDefined();
 
   // The test suite's own failure must not be swallowed either.
-  expect(testStep?.run).not.toMatch(FAILURE_SWALLOWED_PATTERN);
+  expect(testStep?.run?.trim()).toMatch(/^npm test\b[^;|&\n]*$/);
   expect(testStep?.["continue-on-error"]).toBeFalsy();
   expect(testStep?.if).toBeUndefined();
 
@@ -263,12 +268,38 @@ describe("negative control: the pre-Phase-29 shape is rejected", () => {
     expect(() => assertCiWorkflowShape(workflow)).toThrow();
   });
 
-  it("fails when the npm test step's failure is swallowed", () => {
+  it.each(["npm test || true", "npm test; true", "npm test || :", "echo npm test"])(
+    "fails when the npm test command cannot fail the step: %s",
+    (run) => {
+      const workflow = baseWorkflow();
+      const testStep = workflow.jobs!.test!.steps!.find((step) => step.run === "npm test");
+      testStep!.run = run;
+
+      expect(() => assertCiWorkflowShape(workflow)).toThrow();
+    },
+  );
+
+  it("fails when the test job depends on another job (skipped along with it)", () => {
     const workflow = baseWorkflow();
-    const testStep = workflow.jobs!.test!.steps!.find((step) => step.run === "npm test");
-    testStep!.run = "npm test || true";
+    workflow.jobs!.test!.needs = "lint";
 
     expect(() => assertCiWorkflowShape(workflow)).toThrow();
+  });
+
+  it("fails when the pull_request trigger is filtered to branches other than main", () => {
+    const workflow = baseWorkflow();
+    workflow.on!.pull_request = { branches: ["develop"] };
+
+    expect(() => assertCiWorkflowShape(workflow)).toThrow();
+  });
+
+  it("accepts harmless edits: reordered typecheck flags and an unfiltered pull_request", () => {
+    const workflow = baseWorkflow();
+    const typecheckStep = workflow.jobs!.test!.steps!.find((step) => step.run?.includes("typecheck"));
+    typecheckStep!.run = "npm run typecheck --if-present --workspaces";
+    workflow.on!.pull_request = null;
+
+    expect(() => assertCiWorkflowShape(workflow)).not.toThrow();
   });
 });
 
@@ -316,7 +347,8 @@ function resolveWorkspaceDirs(): string[] {
 const WORKSPACE_DIRS = resolveWorkspaceDirs();
 
 function assertHasTypecheckScript(pkg: { scripts?: Record<string, string> }): void {
-  expect(pkg.scripts?.typecheck).toBeTruthy();
+  // The command too, not just its presence: `tsc ... || true` would pass vacuously.
+  expect(pkg.scripts?.typecheck).toMatch(/^tsc\b[^;|&\n]*$/);
 }
 
 describe("every --if-present typecheck target still defines a typecheck script", () => {
@@ -340,6 +372,12 @@ describe("every --if-present typecheck target still defines a typecheck script",
 describe("negative control: a workspace package.json missing scripts.typecheck is rejected", () => {
   it("fails when scripts.typecheck is absent (the exact --if-present silent-skip hole)", () => {
     const brokenPkg = { name: "@toastmasters/example", scripts: { build: "tsc" } };
+
+    expect(() => assertHasTypecheckScript(brokenPkg)).toThrow();
+  });
+
+  it("fails when the script swallows its own failure", () => {
+    const brokenPkg = { scripts: { typecheck: "tsc --noEmit -p tsconfig.json || true" } };
 
     expect(() => assertHasTypecheckScript(brokenPkg)).toThrow();
   });

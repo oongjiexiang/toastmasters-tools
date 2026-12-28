@@ -337,12 +337,18 @@ const PROGRESS_REPORT_HEADER = [
  * Only space characters are stripped for this check, not tab/CR: those are
  * themselves trigger characters, so stripping them first would erase the
  * very character the check is looking for.
+ *
+ * Triggers after an embedded `;`, tab or line break get the same prefix: a
+ * spreadsheet that splits on one of those (`;` is the default list separator
+ * in many European locales) would otherwise start a new, live cell there.
+ * Quoting alone does not stop that.
  */
 function csvField(value: string | number): string {
   let str = String(value);
   if (/^[=+\-@\t\r]/.test(str.replace(/^[ \u00A0]+/, ""))) {
     str = `'${str}`;
   }
+  str = str.replace(/([;\t\r\n][ \u00A0"]*)(?=[=+\-@])/g, "$1'");
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }

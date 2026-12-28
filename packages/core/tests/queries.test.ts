@@ -853,7 +853,23 @@ describe("buildProgressReportCsv", () => {
     const dataRow = csv.split("\r\n")[1];
 
     expect(dataRow).toBe(
-      '"\'\r=1+1",alice@example.com,PM1,Presentation Mastery,Level 2,2,In Progress',
+      '"\'\r\'=1+1",alice@example.com,PM1,Presentation Mastery,Level 2,2,In Progress',
+    );
+  });
+
+  it.each([
+    ["Smith;=1+1;", "Smith;'=1+1;"],
+    ["Smith; \u00A0@SUM(1)", "Smith; \u00A0'@SUM(1)"],
+    ["Smith\t+1", "Smith\t'+1"],
+    ['Smith;"=1+1"', '"Smith;""\'=1+1"""'],
+    // Negative controls: ordinary names must be left alone.
+    ["Smith; Jones", "Smith; Jones"],
+    ["Mary-Jane O'Brien", "Mary-Jane O'Brien"],
+  ])("neutralizes formula triggers after an embedded separator: %j", (name, expected) => {
+    const csv = buildProgressReportCsv([memberSummary({ name })]);
+
+    expect(csv.split("\r\n")[1]).toBe(
+      `${expected},alice@example.com,PM1,Presentation Mastery,Level 2,2,In Progress`,
     );
   });
 });

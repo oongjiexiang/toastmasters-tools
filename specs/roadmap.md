@@ -2327,7 +2327,7 @@ Phase 15 used for its pipeline-only patch._
 > fixes. It rejects a missing, reordered, skipped or failure-swallowing typecheck step, and any
 > workspace without a `typecheck` script.
 > **Version deviation:** `1.11.4` was never cut. `main` had already reached `1.13.0`, so this ships
-> in Phase 32's `1.14.0`; item 5 was checked against that. Observed: 334 core + 231 desktop = 565.
+> in Phase 32's `1.14.0`; item 5 was checked against that. Observed: 347 core + 231 desktop = 578.
 
 ---
 
@@ -2599,7 +2599,7 @@ can drop into an email or spreadsheet. User-facing change to the `.exe` — **mi
 4. [x] A unit test proves the serializer's row-per-pathway shape, the status-label mapping, and
    comma/quote escaping (RFC-4180); a `main-ipc` test proves the no-data paths return an error
    `IpcResult` without opening a save dialog and the happy path writes the CSV and returns the path.
-5. [x] `npm test` green: 334 core + 231 desktop = 565 on the reconciled tree (PR #17 itself
+5. [x] `npm test` green: 347 core + 231 desktop = 578 on the reconciled tree (PR #17 itself
    observed 517 before its review fixes); `npm run typecheck --workspaces --if-present`,
    `npm run lint`, and `npm run format:check` all clean.
 6. [x] `grep -h '"version"' package.json packages/*/package.json apps/*/package.json` — all read
@@ -2676,7 +2676,7 @@ branch and affecting both the badge and the just-shipped report. Correctness fix
 
 1. [ ] `grep -n "not-started" packages/core/queries.ts` — the fallback is now guarded by a
    `nextLevel === "Level 1"` (no-approved-level) condition, not an unconditional return.
-2. [ ] `npm test` green (floor: the Phase 32 count, 565 — 334 core + 231 desktop) including the new
+2. [ ] `npm test` green (floor: the Phase 32 count, 578 — 347 core + 231 desktop) including the new
    `computeStatus` cases and their negative control, which must fail against the pre-fix source.
 3. [ ] `npm run typecheck --workspaces --if-present`, `npm run lint`, and `npm run format:check` all
    clean.
@@ -2781,7 +2781,7 @@ the roster/summary, already shipped as Phase 32)._
    in `apps/desktop/src/renderer/lib/api.ts`.
 3. [ ] `grep -n "diffCsvControl" packages/ui/components/DashboardHeader.tsx apps/desktop/src/renderer/views/DashboardView.tsx`
    — the optional slot exists and the renderer passes an "Export changes" button into it.
-4. [ ] `npm test` green (floor: the Phase 33 count, 565+) including the serializer escaping cases,
+4. [ ] `npm test` green (floor: the Phase 33 count, 578+) including the serializer escaping cases,
    their negative control, and the `main-ipc` no-dialog-on-`SNAPSHOT_MISSING` case;
    `npm run typecheck --workspaces --if-present`, `npm run lint`, and `npm run format:check` all clean.
 5. [ ] `grep -h '"version"' package.json packages/*/package.json apps/*/package.json` — all read
