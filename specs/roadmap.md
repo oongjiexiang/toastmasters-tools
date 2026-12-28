@@ -2256,7 +2256,7 @@ new feature — patch bump → `1.11.3`.**_
 
 ---
 
-## Phase 29 — Not started (Add a typecheck gate to CI, patch → 1.11.4)
+## Phase 29 — Done (Add a typecheck gate to CI, shipped with Phase 32 in 1.14.0)
 
 _Phase 23's closing note flagged a concrete, evidenced CI gap: `.github/workflows/ci.yml`'s
 `test` job runs `npm test` only and **never** runs any workspace's `typecheck` script. That is
@@ -2280,45 +2280,54 @@ Phase 15 used for its pipeline-only patch._
 > required check would need a repo-admin branch-protection change out-of-band — folding typecheck
 > into `test` keeps the existing required gate covering it with no settings change.
 
-- [ ] **Add a typecheck step to `ci.yml`'s `test` job.** After `npm ci` (and alongside
+- [x] **Add a typecheck step to `ci.yml`'s `test` job.** After `npm ci` (and alongside
       `npm test`), run `npm run typecheck --workspaces --if-present` so a `tsc` error in
       `@toastmasters/core`, `@toastmasters/ui`, or `@toastmasters/desktop` fails the PR check.
       Keep it in the **same `test` job** so the branch-protection `test` context (`CONTRIBUTING.md`)
       already gates it — do **not** add a new job or a new required status check (that would need a
       repo-admin `gh api .../branches/main/protection` change, out of this codebase's scope).
-- [ ] **Confirm the current tree passes the new gate.** `npm run typecheck --workspaces
+- [x] **Confirm the current tree passes the new gate.** `npm run typecheck --workspaces
       --if-present` must already exit 0 across all three workspaces (it does, per the Phase 24/25
       notes), so the step goes green on its first CI run rather than immediately red-lining `main`.
-- [ ] **(housekeeping, from the same Phase 23 finding) Hoist the `typescript` pin.** Optionally
+- [x] **(housekeeping, from the same Phase 23 finding) Hoist the `typescript` pin.** Optionally
       add `typescript: ^5.0.0` to the **root** `package.json` `devDependencies` as a single source
       of truth, so a future dependency reshuffle can't silently hoist a different major into a
       workspace that lacks its own pin — the precise `packages/ui` failure mode above. Keep the
       per-workspace pins consistent; do not remove them unless the root pin demonstrably covers
       every workspace's resolution.
-- [ ] **Structural guard (mirror the existing pattern).** Add a `ci.yml` structural test in the
+- [x] **Structural guard (mirror the existing pattern).** Add a `ci.yml` structural test in the
       same shape as `packages/core/tests/release-workflow.test.ts` (js-yaml load + a negative
       control): assert the `test` job includes the `typecheck` invocation, with a control that
       fails against the pre-phase `ci.yml` shape so the gate can't be silently dropped later.
-- [ ] **Version bump:** patch-bump every workspace `package.json` `version` to `1.11.4`; after
+- [x] **Version bump:** patch-bump every workspace `package.json` `version` to `1.11.4`; after
       validation, tag `v1.11.4` (or let the merge-to-`main` automation cut it).
 
 **Validation:**
-1. [ ] `grep -nE "typecheck" .github/workflows/ci.yml` — the `test` job runs a workspace
+1. [x] `grep -nE "typecheck" .github/workflows/ci.yml` — the `test` job runs a workspace
       typecheck; the file still parses as valid YAML (js-yaml load).
-2. [ ] `npm run typecheck --workspaces --if-present` exits 0 across `@toastmasters/core`,
+2. [x] `npm run typecheck --workspaces --if-present` exits 0 across `@toastmasters/core`,
       `@toastmasters/ui`, and `@toastmasters/desktop` — the new gate is green on the current tree.
-3. [ ] `npm test` green (floor: the Phase 28 count, 478 — 272 core + 206 desktop) including the
+3. [x] `npm test` green (floor: the Phase 28 count, 478 — 272 core + 206 desktop) including the
       new `ci.yml` structural test and its negative control (which must fail on the pre-phase
       workflow shape).
-4. [ ] If the `typescript` pin was hoisted: `grep -n "typescript" package.json` shows the root
+4. [x] If the `typescript` pin was hoisted: `grep -n "typescript" package.json` shows the root
       pin and each workspace still resolves a `5.x` (no TS6 drift); `npm run typecheck` stays
       clean.
-5. [ ] `grep -h '"version"' package.json packages/*/package.json apps/*/package.json` — all read
+5. [x] `grep -h '"version"' package.json packages/*/package.json apps/*/package.json` — all read
       `1.11.4`.
 6. [ ] **Confirmed after push (requires a real PR run on GitHub, not headlessly verifiable —
       same caveat as Phase 15's item 2):** the PR's `test` check runs the typecheck step and stays
       the required context under branch protection; optionally, a deliberately-introduced `tsc`
       error on a throwaway branch turns the `test` check red, proving the gate bites.
+
+> **Closing note (2026-12-28).** The `ci.yml` typecheck step and the TypeScript pin had already
+> landed in commit `75fae31` (the pin as an exact `5.9.3` in root `overrides`, not a
+> `devDependencies` range), and this entry was never updated. What this phase really adds is the
+> guard, `packages/core/tests/ci-workflow.test.ts`, brought over from PR #15 including its review
+> fixes. It rejects a missing, reordered, skipped or failure-swallowing typecheck step, and any
+> workspace without a `typecheck` script.
+> **Version deviation:** `1.11.4` was never cut. `main` had already reached `1.13.0`, so this ships
+> in Phase 32's `1.14.0`; item 5 was checked against that. Observed: 347 core + 231 desktop = 578.
 
 ---
 
@@ -2482,3 +2491,383 @@ matching this repo's convention for visible UI changes (Phase 16, Phase 25, Phas
    "Toastmasters Dashboard v1.13.0" (or whatever version was actually built), and the dashboard
    heading shows the same version as a small muted suffix next to "Toastmasters Dashboard" — not
    competing visually with the heading itself. **Not yet performed — requires a real rebuild.**
+
+---
+
+## Phase 32 — Done (Export the club progress summary as a CSV report, minor → 1.14.0)
+
+_The tool's stated purpose is **weekly/monthly reporting** (README), but today the only export is
+the **raw TI membership CSV** (`DOWNLOAD_MEMBERSHIP_CSV`, the "Membership CSV" button) — the
+untransformed roster, not the pathway-progress picture the VPE actually reports on. To share a
+progress update with the club/area/district the VPE currently has to eyeball the dashboard and
+retype it. This phase adds a one-click **"Export progress report"** that saves the dashboard's own
+derived summary (member, title, pathway, next level, projects remaining, status) as a CSV the VPE
+can drop into an email or spreadsheet. User-facing change to the `.exe` — **minor bump →
+`1.14.0`**, matching this repo's convention for visible new features (Phase 16, Phase 20)._
+
+> **Renumbered on reconciliation (2026-12-28):** built as "Phase 30" at 1.13.0 in PR #17, on a
+> branch that forked before the Phase 27/28 login fixes and never reached `main`. `main` has since
+> used Phase 30 (typography), Phase 31 (version in title) and 1.13.0, so this lands as Phase 32 at
+> 1.14.0. Test counts quoted in the plan and closing note below are PR #17's own; the reconciled
+> tree's counts are in validation item 5. PR #16's branch also carries an unimplemented competing
+> spec for the same feature ("Export the member overview as CSV"); it was not adopted.
+>
+> **Fixed during reconciliation:** the suggested filename used the UTC date, so an export near
+> midnight was named a day off; it now uses the local date. The tester also added an integration
+> test (`apps/desktop/tests/progress-export-integration.test.tsx`) running renderer to SQLite with
+> only Electron faked.
+
+> **Finding (grounds the scope — read directly off the code, not assumed):** the derived summary
+> already exists as a transport-agnostic read-model — `listMembers()`
+> (`packages/core/queries.ts:150`) returns `MemberSummary[]`, each with `name`, `email`, `title`,
+> and a `pathways[]` array of `{ pathway, title, nextLevel, remaining, status }`. Nothing consumes
+> it as an export yet; the renderer only renders it into the table. The **save-to-disk plumbing
+> also already exists** and this phase mirrors it exactly: `IPC.DOWNLOAD_MEMBERSHIP_CSV` →
+> `apps/desktop/src/main/index.ts:181` (`dialog.showSaveDialog` → write file) →
+> `downloadMembershipCsv()` in `apps/desktop/src/renderer/lib/api.ts` → the `membershipCsvControl`
+> slot button in `DashboardView.tsx`/`DashboardHeader.tsx`. So this is a **new serializer + a
+> parallel copy of an established IPC/handler/button path**, not new architecture. Note the CSV
+> serializer must be **hand-rolled** — `csv-stringify`/`buildCsv` were deliberately dropped in
+> Phase 10 (no importer remained), and this app has no CDN/runtime deps to add; a small pure
+> function is the established preference and is trivially unit-testable.
+
+- [x] **(item 1) Core: a pure CSV serializer for the summary.** Add `buildProgressReportCsv(members:
+  MemberSummary[]): string` to `packages/core/queries.ts` (export it from the **existing**
+  `@toastmasters/core/queries` subpath — no new `exports`-map entry, so no
+  `packages/core/tests/workspace.test.ts` exports-guard change). Emit **one row per
+  (member, pathway)** — a member enrolled in two paths yields two rows — with a header row and
+  these exact columns, in order: `Name, Email, Title, Pathway, Next Level, Projects Remaining,
+  Status`. `Name`/`Email`/`Title` are the member-level fields; `Pathway`/`Next Level`/`Projects
+  Remaining` come from the `PathwaySummary`; `Status` is the **human-readable badge label** the
+  table already shows (`completed`→`Completed`, `ready`→`Ready`, `close`→`Close`,
+  `in-progress`→`In Progress`, `not-started`→`Not Started`) — reuse an existing status-label map if
+  one is already shared in `packages/ui`, otherwise define the mapping locally in the serializer.
+  **RFC-4180-style escaping is load-bearing:** pathway names and member names can contain commas
+  (`Presentation Mastery`, `O'Brien, Jr.`) — any field containing a comma, double-quote, or newline
+  must be wrapped in double-quotes with embedded quotes doubled. Use `\r\n` line endings (Excel-safe).
+- [x] **(item 2) Main: a `DOWNLOAD_PROGRESS_CSV` IPC + handler.** Add the channel constant to
+  `apps/desktop/src/shared/ipc.ts` (`IPC.DOWNLOAD_PROGRESS_CSV`) and a `downloadProgressCsv(): Promise<IpcResult<string | null>>`
+  method on `ToastmastersBridge` there (same signature as `downloadMembershipCsv` — resolves to the
+  saved path, or `null` when the user cancels the dialog). Handler in
+  `apps/desktop/src/main/index.ts` mirrors the `DOWNLOAD_MEMBERSHIP_CSV` handler: call
+  `core.listMembers()`, and
+  - if it returns `{ ok: false, ... }` (`SNAPSHOT_MISSING`), return that as the `IpcResult` error so
+    the renderer toasts "No data yet" — do **not** open a save dialog;
+  - if it returns `ok` but with **zero** members (fresh install, `latestSnapshotAt: null`), return an
+    error `IpcResult` with a clear "No members to export — Refresh first." message, again without a
+    dialog;
+  - otherwise serialize via `buildProgressReportCsv` (re-export it through
+    `apps/desktop/src/main/core.ts` alongside the existing `listMembers` re-export), `showSaveDialog`
+    with a default filename of `progress-report-<YYYY-MM-DD>.csv` in `app.getPath("downloads")` and a
+    `CSV` filter, write the file, and return the saved path.
+  Wire it into the preload bridge (`apps/desktop/src/preload/index.ts`) exactly as
+  `downloadMembershipCsv` is.
+- [x] **(item 3) Renderer: an "Export progress report" button.** Add `downloadProgressCsv()` to
+  `apps/desktop/src/renderer/lib/api.ts` (mirror `downloadMembershipCsv`) and a `handleExportReport`
+  in `DashboardView.tsx` mirroring `handleDownloadCsv` (success toast `Saved to <path>` when a path
+  comes back, no toast on cancel/`null`, error toast on throw). Surface it next to the existing
+  "Membership CSV" button: add a new **optional** `progressCsvControl?: React.ReactNode` slot to
+  `DashboardHeader` (`packages/ui/components/DashboardHeader.tsx`), rendered in the same button
+  group as `membershipCsvControl` (line ~123) — an optional slot keeps every other consumer
+  unaffected, following the `authControl`/`themeControl` precedent. Label it "Export report" (or
+  "Progress CSV") with a `FileDown`/`Download` `lucide-react` icon, `variant="outline" size="sm"` to
+  match its neighbour.
+- [x] **(item 4) Tests.** Unit-test `buildProgressReportCsv` in `packages/core/tests` (mirror the
+  existing `queries` test style): header row present; one row per member-pathway (a two-pathway
+  member → two rows); status enum → badge-label mapping; **escaping** of a field containing a comma
+  and one containing a double-quote; empty input → header row only. Add a `main-ipc.test.ts` case for
+  the new handler (mock `listMembers` + `dialog.showSaveDialog`): asserts the `SNAPSHOT_MISSING` and
+  empty-members paths return an error `IpcResult` **without** calling `showSaveDialog`, and the happy
+  path writes the serialized CSV and returns the path. Extend `preload.test.ts` to assert the bridge
+  exposes `downloadProgressCsv`.
+- [x] **(item 5) Docs.** In `README.md`'s Dashboard section, add a short "Progress report download"
+  bullet under (or beside) the existing "Membership file download" one, describing what the exported
+  CSV contains. In `apps/desktop/USER_GUIDE.md`, add a numbered step under the reporting/export
+  section: click **Export report**, choose where to save, open the CSV in Excel/Sheets for the
+  weekly/monthly update.
+- [x] **Version bump:** minor-bump every workspace `package.json` `version` to `1.14.0`; after
+  validation, tag `v1.14.0` (or let the merge-to-`main` automation cut it).
+
+**Validation:**
+1. [x] `grep -n "buildProgressReportCsv" packages/core/queries.ts` — the serializer exists and is
+   exported from the `@toastmasters/core/queries` subpath.
+2. [x] `grep -n "DOWNLOAD_PROGRESS_CSV" apps/desktop/src/shared/ipc.ts apps/desktop/src/main/index.ts apps/desktop/src/preload/index.ts`
+   — channel declared, handler registered, and bridged in preload; `downloadProgressCsv` is on
+   `ToastmastersBridge` and in `apps/desktop/src/renderer/lib/api.ts`.
+3. [x] `grep -n "progressCsvControl" packages/ui/components/DashboardHeader.tsx apps/desktop/src/renderer/views/DashboardView.tsx`
+   — the optional slot exists and the renderer passes an "Export report" button into it.
+4. [x] A unit test proves the serializer's row-per-pathway shape, the status-label mapping, and
+   comma/quote escaping (RFC-4180); a `main-ipc` test proves the no-data paths return an error
+   `IpcResult` without opening a save dialog and the happy path writes the CSV and returns the path.
+5. [x] `npm test` green: 347 core + 231 desktop = 578 on the reconciled tree (PR #17 itself
+   observed 517 before its review fixes); `npm run typecheck --workspaces --if-present`,
+   `npm run lint`, and `npm run format:check` all clean.
+6. [x] `grep -h '"version"' package.json packages/*/package.json apps/*/package.json` — all read
+   `1.14.0`.
+7. [ ] **Manual (user):** with real data loaded, click **Export report**, save the CSV, and open it
+   in a spreadsheet — confirm one row per member-pathway, readable status labels, and that a member
+   or pathway name containing a comma stays in a single column (escaping held). Confirm the button is
+   disabled-path-safe on a fresh install (toasts "No data yet"/"No members to export", no empty file
+   dialog), and that the existing "Membership CSV" download is unaffected.
+
+> **Note:** Validation items 1–6 were independently re-verified against the live repo during this
+> docs pass (not just taken from the implementer's self-report) — no surprises found; the shipped
+> code matches the plan exactly, including the exact column order (`Name, Email, Title, Pathway,
+> Next Level, Projects Remaining, Status`), RFC-4180 escaping, `\r\n` line endings, and the
+> `SNAPSHOT_MISSING`/empty-members no-dialog guards on the IPC handler. `npm test` reproduced
+> **517/517** total (302/302 core, 215/215 desktop — comfortably above the 492 floor), and
+> `npm run typecheck --workspaces --if-present`, `npm run lint`, and `npm run format:check` all ran
+> clean. **Validation item 7 remains open by design** — it requires a human looking at the
+> rendered app, matching this repo's convention for manual/user-only validation steps (see
+> Phase 27's item 7, Phase 28's item 6, Phase 29's item 7).
+
+---
+
+## Phase 33 — Not started (Fix: finished/advanced members mislabeled "Not Started" in the status badge and progress report, patch → 1.14.1)
+
+_The dashboard status badge and the Phase 32 progress-report CSV both read a member's status
+from `computeStatus` (`packages/core/queries.ts:114`). Its final fallback returns `"not-started"`
+whenever no project in the **current** level is done — with no check for levels the member has
+already approved. So a member who has approved Levels 1–5 and is only awaiting Path Completion is
+labelled **Not Started**, and so is anyone who finished an earlier level but hasn't yet started the
+next level's projects. Reproduced by the tester — the exported row reads
+`A B,a@b.c,DL5,Dynamic Leadership,Path Completion,0,Not Started`. This is a data-accuracy defect —
+the opposite of the mission's "fast, **accurate** snapshot" (`specs/mission.md`) — predating this
+branch and affecting both the badge and the just-shipped report. Correctness fix, no new feature —
+**patch bump → `1.14.1`** (Phase 27/28 precedent for bug-fix patches)._
+
+> **Finding (verified by reading the code, not assumed):** `listMembers`
+> (`packages/core/queries.ts:197`) computes `projectsDone`/`projectsTotal`/`remaining` only when
+> `nextLevel !== "Completed" && nextLevel !== "Path Completion"`, so a Path-Completion-pending
+> member reaches `computeStatus` with all three at `0`; `computeStatus` then falls through every
+> branch to `return "not-started"`. `nextLevelFromFlags` (`packages/core/helpers/pathway.ts:53`)
+> returns `"Level 1"` **only** when no level is approved, `"Level 2".."Level 5"` once earlier
+> levels are approved, and `"Path Completion"` once all five are — so "has the member approved any
+> level?" is already derivable from `nextLevel` alone, with no new data or query. The fix is local
+> to `computeStatus` plus the test suites that pin it; the project-count block is **not** touched,
+> so the CSV's numeric "Projects Remaining" column is unchanged.
+
+- [ ] **Fix `computeStatus` (`packages/core/queries.ts`).** A member is `"not-started"` only when
+      they have **no approved level** and have done no projects in the first level — i.e.
+      `nextLevel === "Level 1" && projectsDone === 0`. Add a guard so that when `nextLevel !== "Level 1"`
+      (at least one level approved) and no earlier branch matched, the status is `"in-progress"`,
+      not `"not-started"`. The `"completed"`, `"ready"` (level done, awaiting approval), and
+      `"close"` (1 project left) branches are unchanged. Net effect: Path-Completion-pending members
+      and "approved an earlier level, next level not yet started" members both become
+      `"in-progress"`; a genuinely untouched member (no levels, no projects) stays `"not-started"`.
+- [ ] **Decision — Path Completion maps to `"in-progress"`, not a new status.** Do **not** add an
+      enum value to `PathwaySummary["status"]` (`queries.ts:69`) — that would ripple into every
+      badge colour in `MemberTable`/`LevelAccordion`, the `STATUS_LABELS` map (`queries.ts:307`),
+      and the Phase 32 serializer, well beyond a bug fix. Do **not** expand the project-count block
+      to compute Path Completion projects here (it would change the exported "Projects Remaining"
+      numbers for those members) — recorded as an open question below.
+- [ ] **Tests with negative controls (`packages/core/tests`, mirror the existing `queries` test
+      style).** Assert: (a) a Levels-1–5-approved, Path-Completion-pending member resolves to
+      `"in-progress"`, with a **negative control** that the pre-fix code returned `"not-started"` for
+      the same fixture (the exact reproduced bug); (b) a member who approved Levels 1–2 but has done
+      0 projects in Level 3 resolves to `"in-progress"`, not `"not-started"`; (c) a member with no
+      approved level and no projects **still** resolves to `"not-started"` (proves the fix doesn't
+      over-correct); (d) the existing `"ready"`/`"close"`/`"completed"` paths are unchanged. Extend
+      the `buildProgressReportCsv` test (`queries.ts:370`) so the Status column for the reproduced
+      Path-Completion fixture reads `In Progress`, not `Not Started`.
+- [ ] **Version bump:** patch-bump every workspace `package.json` `version` to `1.14.1`.
+
+**Validation:**
+
+1. [ ] `grep -n "not-started" packages/core/queries.ts` — the fallback is now guarded by a
+   `nextLevel === "Level 1"` (no-approved-level) condition, not an unconditional return.
+2. [ ] `npm test` green (floor: the Phase 32 count, 578 — 347 core + 231 desktop) including the new
+   `computeStatus` cases and their negative control, which must fail against the pre-fix source.
+3. [ ] `npm run typecheck --workspaces --if-present`, `npm run lint`, and `npm run format:check` all
+   clean.
+4. [ ] `grep -h '"version"' package.json packages/*/package.json apps/*/package.json` — all read
+   `1.14.1`.
+5. [ ] **Manual (user):** with real data loaded, confirm a member awaiting only Path Completion
+   shows the **In Progress** badge (not **Not Started**) on the dashboard, and the exported progress
+   report's Status column reads `In Progress` for that row.
+
+> **Open questions (nobody available to answer — decisions recorded, left for the VPE):**
+> - Should a Path-Completion-pending member (all five levels approved) get a more celebratory /
+>   near-done status than plain `"in-progress"` — e.g. reusing `"ready"`, or a distinct
+>   "Path Completion pending" badge — and should `listMembers` compute the actual Path Completion
+>   project counts so its "Projects Remaining" column and status are exact rather than `0`/inferred?
+>   Deferred: it needs VPE input on wording and would change the Phase 32 CSV's numeric column for
+>   those members. Decided here in favour of the minimal, strictly-more-accurate `"in-progress"` fix.
+> - Status is derived purely from level-approval flags + current-level project counts; it does not
+>   consider project completions in **already-approved** levels. Out of scope for this fix.
+
+---
+
+## Phase 34 — Not started (Export "What changed" as a CSV report, minor → 1.15.0)
+
+_The tool's headline purpose is **weekly/monthly reporting** (`README.md`), and the content of a
+weekly/monthly update is *what changed since last time* — who advanced a level, who joined, who
+left, whose membership status changed. That data already exists and is shown on screen by the
+"What changed?" panel (`DiffSection`, mounted at
+`apps/desktop/src/renderer/views/DashboardView.tsx:315`, backed by `getDiff` → `DiffResult`,
+`packages/core/queries.ts:294`), but there is **no way to export it** — the only exports are the raw
+TI roster (`DOWNLOAD_MEMBERSHIP_CSV`) and the full current summary (`DOWNLOAD_PROGRESS_CSV`,
+Phase 32). To share "what changed" the VPE must read the panel and retype it. This phase adds a
+one-click **"Export changes"** that saves the diff as a CSV, completing the export trio (raw roster
+/ current summary / what-changed) the reporting mission calls for. User-facing feature —
+**minor bump → `1.15.0`** (Phase 20/32 precedent). This exports the snapshot **diff**, which is
+distinct from — and must not be confused with — PR #16's un-adopted "member overview CSV" (that was
+the roster/summary, already shipped as Phase 32)._
+
+> **Finding (verified by reading the code):** this is a **new serializer plus a parallel copy of the
+> established Phase 32 download path**, not new architecture. The serializer reuses the existing
+> `csvField`/`csvRow` helpers (`packages/core/queries.ts:341-354`) — RFC-4180 escaping, the OWASP
+> CSV-injection guard, the UTF-8 BOM, and `\r\n` line endings — exactly as `buildProgressReportCsv`
+> does. `DiffResult` (`queries.ts:107`) is
+> `{ progress: { older, newer, changes[] }, membership: { older, newer, joined[], left[], statusChanged[] } }`
+> (row shapes in `packages/core/helpers/db.ts:225-258`); `getDiff` returns `SNAPSHOT_MISSING` when
+> fewer than two snapshots exist in either table (`queries.ts:298`). The IPC/handler/preload/button
+> path mirrors `DOWNLOAD_PROGRESS_CSV` one-for-one (`apps/desktop/src/shared/ipc.ts:25`,
+> `src/main/index.ts:195`, `src/preload/index.ts:21`, `DashboardView.tsx:353`), and the new
+> serializer is re-exported through `apps/desktop/src/main/core.ts:33` alongside
+> `buildProgressReportCsv`. No new scraper, no `better-sqlite3` change.
+
+- [ ] **(item 1) Core serializer.** Add `buildDiffReportCsv(diff: DiffResult): string` to
+      `packages/core/queries.ts`, exported from the **existing** `@toastmasters/core/queries` subpath
+      (no `exports`-map change, so no `workspace.test.ts` guard change). Emit one flat CSV with a
+      header row and these exact columns: `Category, Name, Email, Pathway, Detail`. One row per
+      change: `Advanced` (from `progress.changes` — `Name` = `firstName + " " + lastName`,
+      `Pathway` = `pathName`, `Detail` = gained levels joined with `"; "`), `Joined`/`Left` (from
+      `membership.joined`/`left` — `Name`/`Email`/status from the row, `Pathway` blank, `Detail` = the
+      member's status), and `Status Change` (from `membership.statusChanged` — `Detail` =
+      `"<old> → <new>"`). Reuse `csvField`/`csvRow`, the UTF-8 BOM, and `\r\n` endings.
+- [ ] **Decision — always produce a file, even for a quiet period.** When the diff has zero changes
+      in every category, still emit the header-only CSV (a dated, shareable "nothing changed this
+      period" artifact) rather than erroring. `SNAPSHOT_MISSING` (fewer than two snapshots) is the
+      only no-dialog error path — see item 2.
+- [ ] **(item 2) Main handler + IPC.** Add `IPC.DOWNLOAD_DIFF_CSV` (`apps/desktop/src/shared/ipc.ts`)
+      and `downloadDiffCsv(): Promise<IpcResult<string | null>>` on `ToastmastersBridge`, mirroring
+      `downloadProgressCsv`. Handler in `src/main/index.ts`: call `core.getDiff()`; if `!ok` return
+      `fromQuery(result)` (so `SNAPSHOT_MISSING` toasts "No data yet" with **no** save dialog);
+      otherwise serialize via `buildDiffReportCsv` (re-exported through `src/main/core.ts`),
+      `showSaveDialog` with a default filename `whats-changed-<YYYY-MM-DD>.csv` built from **local**
+      date parts (reuse the Phase 32 handler's local-date construction in `src/main/index.ts` — do
+      **not** use `toISOString()`, which is a day off near midnight), write the file, return the path.
+      Wire it into `src/preload/index.ts` exactly as `downloadProgressCsv`.
+- [ ] **(item 3) Renderer button.** Add `downloadDiffCsv()` to
+      `apps/desktop/src/renderer/lib/api.ts` (mirror `downloadProgressCsv`) and a `handleDownloadDiffCsv`
+      in `DashboardView.tsx` (success toast `Saved to <path>`, no toast on cancel/`null`, error toast
+      on throw). Surface it via a new **optional** `diffCsvControl?: React.ReactNode` slot on
+      `DashboardHeader` (`packages/ui/components/DashboardHeader.tsx`), rendered in the same utility
+      button group as `membershipCsvControl`/`progressCsvControl` (around line 145), following the
+      `authControl`/`themeControl`/`progressCsvControl` precedent so no other consumer is affected.
+      Label "Export changes" with a `lucide-react` icon, `variant="outline" size="sm"`.
+- [ ] **(item 4) Tests with negative controls.** Unit-test `buildDiffReportCsv` in
+      `packages/core/tests`: header present; an `Advanced` row with multiple gained levels joined by
+      `"; "`; `Joined`/`Left`/`Status Change` rows mapped correctly; **escaping** of a pathway/name
+      containing a comma and one containing a double-quote (RFC-4180, with a negative control
+      asserting an unescaped join would differ); a zero-change diff yields header-only output. Add a
+      `main-ipc.test.ts` case (mock `getDiff` + `dialog.showSaveDialog`): the `SNAPSHOT_MISSING` path
+      returns an error `IpcResult` **without** opening a dialog, and the happy path writes the CSV and
+      returns the path. Extend `preload.test.ts` to assert the bridge exposes `downloadDiffCsv` (bump
+      its literal count assertions).
+- [ ] **(item 5) Docs.** Add a short "Changes report download" bullet to `README.md`'s Dashboard
+      section (beside "Progress report download") describing the columns, and a numbered step to
+      `apps/desktop/USER_GUIDE.md`'s export section (click **Export changes**, choose where to save,
+      open in Excel/Sheets).
+- [ ] **Version bump:** minor-bump every workspace `package.json` `version` to `1.15.0`.
+
+**Validation:**
+
+1. [ ] `grep -n "buildDiffReportCsv" packages/core/queries.ts apps/desktop/src/main/core.ts` —
+   serializer exists and is re-exported to main.
+2. [ ] `grep -n "DOWNLOAD_DIFF_CSV" apps/desktop/src/shared/ipc.ts apps/desktop/src/main/index.ts apps/desktop/src/preload/index.ts`
+   — channel declared, handler registered, bridged; `downloadDiffCsv` is on `ToastmastersBridge` and
+   in `apps/desktop/src/renderer/lib/api.ts`.
+3. [ ] `grep -n "diffCsvControl" packages/ui/components/DashboardHeader.tsx apps/desktop/src/renderer/views/DashboardView.tsx`
+   — the optional slot exists and the renderer passes an "Export changes" button into it.
+4. [ ] `npm test` green (floor: the Phase 33 count, 578+) including the serializer escaping cases,
+   their negative control, and the `main-ipc` no-dialog-on-`SNAPSHOT_MISSING` case;
+   `npm run typecheck --workspaces --if-present`, `npm run lint`, and `npm run format:check` all clean.
+5. [ ] `grep -h '"version"' package.json packages/*/package.json apps/*/package.json` — all read
+   `1.15.0`.
+6. [ ] **Manual (user):** with at least two snapshots loaded, click **Export changes**, save, and
+   open the CSV — confirm one row per change with readable categories, that a comma-containing
+   name/pathway stays in one column, and that on a fresh install (one or zero snapshots) the button
+   toasts "No data yet" with no empty file dialog.
+
+> **Open questions (nobody available to answer — decisions recorded, left for the VPE):**
+> - The diff is always the two most **recent** snapshots per table, which may be two same-day
+>   refreshes rather than week-over-week — there is no snapshot picker. The exported filename carries
+>   only today's date, not the `older`→`newer` pair; surfacing or choosing the compared dates is
+>   deferred (would need a snapshot-selection UI). Decided: ship the two-most-recent diff as-is,
+>   matching the on-screen panel's existing behaviour.
+
+---
+
+## Phase 35 — Not started (One-click "Refresh all": run both scrapes in sequence, minor → 1.16.0)
+
+_`specs/mission.md` promises a snapshot "runnable in under a minute with **one command**" that
+replaces a "slow, click-heavy" workflow, and `README.md`'s typical workflow is "run both [progress
+and membership] before opening the dashboard." The CLI already supports this — `packages/core/index.ts`
+runs both services in sequence from a single `1 2` selection — but the shipped desktop app does not:
+the VPE must click **Refresh Progress**, watch it finish, then click **Refresh Membership** and watch
+again (`packages/ui/components/DashboardHeader.tsx:125-140`, two separate buttons;
+`apps/desktop/src/renderer/views/DashboardView.tsx:211,232`, two separate handlers). This phase adds a
+single **Refresh all** action that runs progress then membership back-to-back, so the non-technical
+weekly user clicks once and walks away. User-facing feature — **minor bump → `1.16.0`**._
+
+> **Finding (verified by reading the code):** only one refresh can run at a time — the main process
+> keeps a single module-level `currentRefreshController` and both buttons already disable together
+> (`apps/desktop/src/main/index.ts:104`; `isRefreshing` in `DashboardHeader.tsx:103`). So "Refresh
+> all" is a **renderer-level sequence** of the two existing IPC calls, not a new scraper or a new
+> concurrency model: run `refreshProgress()` to completion, then `refreshMembership()`, reusing the
+> existing `handleRefresh` orchestration (`src/main/index.ts:111`), the shared `REFRESH_LOG` console
+> stream, Cancel (`REFRESH_CANCEL`), and the auth-error/`CANCELLED` handling already in
+> `DashboardView.tsx:182-251`. No `packages/core` change and no new IPC channel are required.
+
+- [ ] **(item 1) Renderer sequence.** Add a `handleRefreshAll` in
+      `apps/desktop/src/renderer/views/DashboardView.tsx` that clears the log once, forces the console
+      open, then `await`s `refreshProgress()` followed by `refreshMembership()`. Reuse the existing
+      per-step toast + `reportRefreshError` logic; on an auth error or `CANCELLED` in the first step,
+      **stop** (do not start membership) and surface it with the existing copy. Reload the member
+      table and auth badge once at the end. Keep the two existing single-refresh handlers/buttons
+      as-is — **Refresh all** is additive, not a replacement.
+- [ ] **(item 2) Header control.** Add an `onRefreshAll: () => void` prop and a **Refresh all**
+      `Button` to `DashboardHeader` (`packages/ui/components/DashboardHeader.tsx`), grouped with the
+      two existing Refresh buttons, disabled whenever `isRefreshing` (same guard as the others) and
+      showing the spinner while either step runs. Decision: make **Refresh all** the primary of the
+      three (default variant) and keep the individual buttons secondary/outline, so the one-click
+      path is the obvious default while the granular controls remain for a targeted re-fetch.
+- [ ] **(item 3) Cancel semantics.** Because only one scrape runs at a time, the existing **Cancel**
+      button in the refresh console aborts whichever step is currently in flight. Decision: a cancel
+      during step 1 (progress) stops the whole sequence — do **not** auto-start membership after a
+      cancelled progress step. Confirm the `CANCELLED` branch in the sequence does not fall through
+      into membership.
+- [ ] **(item 4) Tests with negative controls (`apps/desktop/tests`, `@testing-library/react`,
+      mirror `DashboardView.test.tsx`/`App.test.tsx`).** Mock `refreshProgress`/`refreshMembership`
+      and assert: (a) **Refresh all** calls `refreshProgress` then `refreshMembership` in that order
+      (both invoked); (b) a `CANCELLED` or auth error from `refreshProgress` means `refreshMembership`
+      is **never** called (negative control — the exact "don't half-refresh then plough on" bug this
+      can introduce); (c) all three Refresh controls are disabled while the sequence runs; (d) the
+      table reload fires once after both steps succeed.
+- [ ] **(item 5) Docs.** Update `apps/desktop/USER_GUIDE.md`'s "Load your data" step to lead with
+      **Refresh all** (one click for both), keeping the individual buttons documented as the targeted
+      option; mirror the one-line change in `README.md` if it enumerates the buttons.
+- [ ] **Version bump:** minor-bump every workspace `package.json` `version` to `1.16.0`.
+
+**Validation:**
+
+1. [ ] `grep -n "Refresh all\|onRefreshAll" packages/ui/components/DashboardHeader.tsx apps/desktop/src/renderer/views/DashboardView.tsx`
+   — the control and handler exist.
+2. [ ] `npm test` green (floor: the Phase 34 count) including the ordering test and the negative
+   control that `refreshMembership` is not called after a cancelled/failed progress step;
+   `npm run typecheck --workspaces --if-present`, `npm run lint`, and `npm run format:check` all clean.
+3. [ ] `grep -nE "REFRESH_|DOWNLOAD_" apps/desktop/src/shared/ipc.ts` — unchanged (no new channel
+   added; this is a renderer-only sequence), and `git diff --stat` shows no `packages/core` change.
+4. [ ] `grep -h '"version"' package.json packages/*/package.json apps/*/package.json` — all read
+   `1.16.0`.
+5. [ ] **Manual (user):** click **Refresh all** once, confirm the console streams progress then
+   membership back-to-back, the table repopulates at the end, and clicking **Cancel** during the
+   progress step stops cleanly without starting the membership download.
+
+> **Open questions (nobody available to answer — decisions recorded, left for the VPE):**
+> - On a partial failure (progress succeeds, membership 401s because only the TI cookie expired), the
+>   sequence stops after reporting the membership error, but the progress snapshot is already saved —
+>   the table still reflects fresh progress. Decided acceptable (matches today's independent-refresh
+>   behaviour); no rollback of the progress snapshot.
